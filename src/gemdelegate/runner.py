@@ -369,7 +369,7 @@ def execute_ask(
     on_delta: Callable[[str], None] | None = None,
 ) -> AskResult:
     t0 = time.monotonic()
-    if timeout_s is not None and (math.isnan(timeout_s) or timeout_s <= 0):
+    if timeout_s is not None and (not math.isfinite(timeout_s) or timeout_s <= 0):
         raise GemdelegateError(
             "INVALID_INPUT",
             "timeout_s must be > 0",

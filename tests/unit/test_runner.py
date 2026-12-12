@@ -682,7 +682,7 @@ def test_resolve_task_ttl_s_clamps_to_timeout_plus_60_and_honors_override() -> N
     assert resolve_task_ttl_s(1800, 2100.0, cli_task_ttl_s=900) == 900
 
 
-@pytest.mark.parametrize("bad_timeout", [0.0, -5.0, float("nan")])
+@pytest.mark.parametrize("bad_timeout", [0.0, -5.0, float("nan"), float("inf")])
 def test_execute_ask_rejects_invalid_timeout(tmp_path, monkeypatch, bad_timeout) -> None:
     from gemdelegate.config import Config, ProfileConfig
     from gemdelegate.errors import GemdelegateError
