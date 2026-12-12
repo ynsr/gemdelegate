@@ -32,10 +32,19 @@ from .cli_task import task_app
 from .config import ApprovalMode, Config, load_config
 from .doctor import run_doctor
 from .dom_inspect import render_text
-from .errors import EXIT_ACCEPTANCE_FAILED, EXIT_COMPLETED_UNREPORTED, EXIT_ERROR, GemdelegateError
+from .errors import (
+    EXIT_ACCEPTANCE_FAILED,
+    EXIT_COMPLETED_UNREPORTED,
+    EXIT_ERROR,
+    EXIT_TASK_BLOCKED,
+    EXIT_TASK_FAILED,
+    GemdelegateError,
+    SignalTerminated,
+)
 from .inspect_runner import execute_inspect
 from .login import run_login
 from .mcp_stdio import run_stdio_server
+from .model_match import discover_models
 from .output import (
     emit_ask_result,
     emit_error,
@@ -43,6 +52,7 @@ from .output import (
     emit_stream_delta,
     emit_stream_done,
     emit_stream_start,
+    emit_stream_task,
     resolve_output_format,
 )
 from .pool import resolve_profile_for_status
@@ -76,7 +86,7 @@ app = typer.Typer(
         "CLI bridge to Gemini Web via standalone Chrome/Chromium/Brave + loopback CDP.\n\n"
         "Exit codes: 0 success, 1 error, 2 usage/config, 3 network/proxy, 4 partial, "
         "5 needs_human, 6 rate_limited, 7 completed_unreported, 8 acceptance_failed, "
-        "13 gate_mismatch."
+        "9 task_blocked, 10 task_failed, 13 gate_mismatch."
     ),
 )
 app.add_typer(profile_app, name="profile")
@@ -145,12 +155,22 @@ def ask_cmd(
     chat_url: Annotated[str | None, typer.Option("--chat-url", help="Existing Gemini chat URL")] = None,
     continue_session: Annotated[
         bool,
-        typer.Option("--continue", help="Continue the last saved chat session for this profile and repo"),
+        typer.Option(
+            "--continue",
+            help=(
+                "Continue the last saved chat session "
+                "(or combine with --chat-url to skip re-sending the MCP app mention)"
+            ),
+        ),
     ] = False,
     proxy: Annotated[str | None, typer.Option("--proxy", help="Proxy URL override")] = None,
     timezone: Annotated[str | None, typer.Option("--timezone", help="Expected IANA timezone")] = None,
     refresh_timezone: Annotated[bool, typer.Option("--refresh-timezone", help="Bypass GeoIP timezone cache")] = False,
     timeout: Annotated[float | None, typer.Option("--timeout", help="Response timeout in seconds")] = None,
+    task_ttl: Annotated[
+        int | None,
+        typer.Option("--task-ttl", help="Override MCP task TTL in seconds (default: max(config, timeout+60))"),
+    ] = None,
     headed: Annotated[
         bool | None,
         typer.Option("--headed/--headless", help="Run visible (default) or headless browser"),
@@ -184,6 +204,10 @@ def ask_cmd(
         typer.Option("--acceptance-timeout", help="Timeout per acceptance command in seconds"),
     ] = None,
     stream: Annotated[bool, typer.Option("--stream", help="Stream response deltas")] = False,
+    strict_outcome: Annotated[
+        bool,
+        typer.Option("--strict-outcome", help="Exit non-zero when MCP report outcome is blocked (9) or failed (10)"),
+    ] = False,
     dump_dom: Annotated[
         Path | None,
         typer.Option("--dump-dom", help="On UI_SELECTOR_FAILED, write sanitized DOM HTML to this directory"),
@@ -197,9 +221,13 @@ def ask_cmd(
     fmt = resolve_output_format(output, as_json, stream, sys.stdout.isatty())
     seq = 0
 
-    def _on_start(mdl: str | None, prof: str, pt: str, rp: str | None) -> None:
+    def _on_start(mdl: str | None, prof: str, pt: str, rp: str | None, tid: str | None) -> None:
         if stream:
-            emit_stream_start(model=mdl, profile=prof, profile_type=pt, repo_path=rp, fmt=fmt)
+            emit_stream_start(model=mdl, profile=prof, profile_type=pt, repo_path=rp, fmt=fmt, task_id=tid)
+
+    def _on_task(tid: str, att: int) -> None:
+        if stream:
+            emit_stream_task(task_id=tid, attempt=att, fmt=fmt)
 
     def _on_delta(chunk: str) -> None:
         nonlocal seq
@@ -222,6 +250,7 @@ def ask_cmd(
         cli_timezone=timezone,
         refresh_timezone=refresh_timezone,
         timeout_s=timeout,
+        task_ttl_s=task_ttl,
         headed=headed,
         allow_dom_fallback=allow_dom_fallback,
         pull_task=pull_task,
@@ -232,6 +261,7 @@ def ask_cmd(
         acceptance_timeout_s=acceptance_timeout,
         dump_dom=dump_dom,
         on_start=_on_start if stream else None,
+        on_task=_on_task if stream else None,
         on_delta=_on_delta if stream else None,
     )
     if stream:
@@ -242,6 +272,35 @@ def ask_cmd(
         raise typer.Exit(code=EXIT_COMPLETED_UNREPORTED)
     if result.status == "acceptance_failed":
         raise typer.Exit(code=EXIT_ACCEPTANCE_FAILED)
+    if strict_outcome and result.outcome == "blocked":
+        raise typer.Exit(code=EXIT_TASK_BLOCKED)
+    if strict_outcome and result.outcome == "failed":
+        raise typer.Exit(code=EXIT_TASK_FAILED)
+
+
+@app.command("models")
+def models_cmd(
+    profile: Annotated[
+        str | None,
+        typer.Option(
+            "--profile",
+            "-p",
+            help="Profile name to resolve default model for",
+            autocompletion=complete_profiles,
+        ),
+    ] = None,
+    output: OutputOpt = None,
+    as_json: JsonFlag = False,
+    no_color: NoColor = False,
+) -> None:
+    """List configured and built-in Gemini Web model choices (offline)."""
+    cfg = load_config()
+    payload = discover_models(cfg, profile_name=profile)
+    fmt = (output or ("json" if as_json else "table")).lower()
+    if fmt == "json":
+        print(json.dumps(payload, indent=2))
+    else:
+        emit_records(payload["models"], fmt, columns=["id", "default", "source"], no_color=is_no_color())
 
 
 @app.command("login")
@@ -515,6 +574,8 @@ def main() -> None:
         _fail(exc)
     except KeyboardInterrupt:
         raise SystemExit(130) from None
+    except SignalTerminated as exc:
+        raise SystemExit(exc.exit_code) from None
     except Exception as exc:
         if os.environ.get("GEMDELEGATE_VERBOSE"):
             import traceback

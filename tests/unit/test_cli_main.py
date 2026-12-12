@@ -109,3 +109,61 @@ def test_login_cmd_json_and_text(monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     res_text = runner.invoke(cli.app, ["login", "--profile", "work", "--expected-email", "side@example.com"])
     assert res_text.exit_code == 0
     assert "Authenticated profile 'work'" in res_text.stdout
+
+
+def test_main_exits_143_on_signal_terminated(monkeypatch: pytest.MonkeyPatch) -> None:
+    import signal
+
+    from gemdelegate.errors import SignalTerminated
+
+    def _boom(*_args: object, **_kwargs: object) -> None:
+        raise SignalTerminated(signal.SIGTERM)
+
+    monkeypatch.setattr(cli, "app", _boom)
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 143
+
+
+@pytest.mark.parametrize(
+    ("outcome", "strict", "expected_code"),
+    [
+        ("completed", False, 0),
+        ("blocked", False, 0),
+        ("failed", False, 0),
+        ("completed", True, 0),
+        ("blocked", True, 9),
+        ("failed", True, 10),
+    ],
+)
+def test_ask_strict_outcome_exit_codes(
+    monkeypatch: pytest.MonkeyPatch, outcome: str, strict: bool, expected_code: int
+) -> None:
+    from gemdelegate.runner import AskResult
+
+    monkeypatch.setattr(cli, "load_config", lambda: Config())
+    monkeypatch.setattr(
+        cli,
+        "execute_ask",
+        lambda *_a, **_kw: AskResult(
+            response="summary",
+            model="Neon",
+            profile="work",
+            profile_type="paid",
+            chat_url="https://gemini.google.com/app/c1",
+            repo_path=None,
+            elapsed_ms=10,
+            completed_at="2026-12-12T00:00:00Z",
+            status="ok",
+            outcome=outcome,
+            task_id="t1234",
+            summary="summary",
+        ),
+    )
+    args = ["ask", "hello", "--json"]
+    if strict:
+        args.append("--strict-outcome")
+    res = runner.invoke(cli.app, args)
+    assert res.exit_code == expected_code
+    payload = json.loads(res.stdout)
+    assert payload["outcome"] == outcome

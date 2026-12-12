@@ -14,7 +14,7 @@ All default tests pass offline — Playwright and HTTP are mocked; live tests ar
 
 ## Architecture
 
-1. `cli.py` — Typer root app (`ask`, `login`, `status`, `inspect-dom`, `doctor`, `schema`, `mcp-stdio`, `setup`, `profile`, `browser`, `completions`) and `main()` console entry with structured stderr error handling and exit codes `0/1/2/3/4/5/6` (`5=NEEDS_HUMAN`, `6=RATE_LIMITED`).
+1. `cli.py` — Typer root app (`ask`, `models`, `login`, `status`, `inspect-dom`, `doctor`, `schema`, `mcp-stdio`, `setup`, `profile`, `browser`, `task`, `completions`) and `main()` console entry with structured stderr error handling and exit codes `0/1/2/3/4/5/6/7/8/9/10/13` (`5=NEEDS_HUMAN`, `6=RATE_LIMITED`, `9=TASK_BLOCKED`, `10=TASK_FAILED`).
 2. `cli_profile.py` & `cli_browser.py` — `profile` (`add`, `list`, `show`, `use`, `rotate`, `resume`, `remove`) and `browser` (`status`, `stop`) subcommand groups.
 3. `cli_catalog.py` & `cli_help.py` — Command metadata catalog, plain-text `full` help, Rich `compact` help, and `--help-json` rendering.
 4. `config.py` — Pydantic v2 config & profile models (`ProxyConfig`, `BrowserConfig`, `PacingConfig`, `LimitsConfig`, `McpConfig`, `ApprovalsConfig`, `SelectorsConfig`) under `GEMDELEGATE_CONFIG_DIR`.

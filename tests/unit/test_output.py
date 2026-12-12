@@ -13,6 +13,7 @@ from gemdelegate.output import (
     emit_stream_delta,
     emit_stream_done,
     emit_stream_start,
+    emit_stream_task,
     resolve_output_format,
 )
 from gemdelegate.runner import AskResult
@@ -139,3 +140,41 @@ def test_emit_error_json_vs_human():
     )
     assert "down" in err_human.getvalue()
     assert "start proxy" in err_human.getvalue()
+
+
+def test_emit_stream_start_includes_task_id() -> None:
+    buf = io.StringIO()
+    emit_stream_start(
+        model="Neon",
+        profile="work",
+        profile_type="paid",
+        repo_path="/tmp/repo",
+        fmt="jsonl",
+        task_id="abc12345",
+        stdout=buf,
+    )
+    ev = json.loads(buf.getvalue().strip())
+    assert ev["type"] == "start"
+    assert ev["task_id"] == "abc12345"
+
+    buf_none = io.StringIO()
+    emit_stream_start(
+        model="Neon",
+        profile="work",
+        profile_type="paid",
+        repo_path=None,
+        fmt="jsonl",
+        stdout=buf_none,
+    )
+    ev_none = json.loads(buf_none.getvalue().strip())
+    assert ev_none["task_id"] is None
+
+
+def test_emit_stream_task_emits_jsonl_event() -> None:
+    buf = io.StringIO()
+    emit_stream_task(task_id="retry999", attempt=1, fmt="jsonl", stdout=buf)
+    ev = json.loads(buf.getvalue().strip())
+    assert ev["type"] == "task"
+    assert ev["task_id"] == "retry999"
+    assert ev["attempt"] == 1
+    assert ev["started_at"].endswith("Z")

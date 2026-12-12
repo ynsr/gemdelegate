@@ -4,6 +4,7 @@ import pytest
 
 from gemdelegate.config import (
     Config,
+    McpConfig,
     ProfileConfig,
     add_profile,
     config_path,
@@ -212,3 +213,7 @@ def test_save_config_sets_0600_permissions(monkeypatch, tmp_path):
     monkeypatch.setenv("GEMDELEGATE_CONFIG_DIR", str(cfg_dir))
     saved = save_config(Config())
     assert (saved.stat().st_mode & 0o777) == 0o600
+
+
+def test_mcp_default_task_ttl_is_30_minutes() -> None:
+    assert McpConfig().task_ttl_s == 1800

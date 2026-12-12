@@ -41,10 +41,11 @@ def test_profile_crud_and_csv_header(monkeypatch, tmp_path):
     # Empty profile list in CSV still emits header row
     res_csv = runner.invoke(app, ["profile", "list", "-o", "csv"])
     assert res_csv.exit_code == 0
-    assert (
-        res_csv.stdout.splitlines()[0]
-        == "name,type,default_model,max_concurrency,enabled,browser_binary,identity,halted,imported,user_data_dir"
+    expected_header = (
+        "name,type,default,default_model,max_concurrency,enabled,"
+        "browser_binary,identity,halted,imported,user_data_dir"
     )
+    assert res_csv.stdout.splitlines()[0] == expected_header
 
     # Add, show, use, dry-run remove, remove
     res_add = runner.invoke(app, ["profile", "add", "work", "--type", "paid", "--default", "--json"])

@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import os
 import re
+from collections.abc import Mapping
+from typing import Any
 
 _CANDIDATE_SPLIT_RE = re.compile(r"[,|]")
 _TOKEN_RE = re.compile(r"[a-z0-9]+(?:\.[a-z0-9]+)*")
@@ -114,3 +117,84 @@ def match_model_candidate(candidates: list[str], available: list[tuple[str, bool
             if cand_set.issubset(opt_set):
                 return idx
     return None
+
+
+def discover_models(
+    cfg: Any,
+    *,
+    profile_name: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Build offline model discovery payload from config, env, and built-in defaults."""
+    from .errors import GemdelegateError
+
+    environ = env if env is not None else os.environ
+    target_name: str | None = None
+    target_prof: Any = None
+    if profile_name is not None:
+        if profile_name not in cfg.profiles:
+            raise GemdelegateError(
+                "PROFILE_NOT_FOUND",
+                f"profile {profile_name!r} does not exist",
+                "run `gemdelegate profile list` to see available profiles",
+            )
+        target_name = profile_name
+        target_prof = cfg.profiles[profile_name]
+    elif cfg.default_profile and cfg.default_profile in cfg.profiles:
+        target_name = cfg.default_profile
+        target_prof = cfg.profiles[cfg.default_profile]
+    else:
+        for pname, prof in cfg.profiles.items():
+            if prof.enabled:
+                target_name = pname
+                target_prof = prof
+                break
+
+    env_model = (environ.get("GEMDELEGATE_MODEL") or "").strip()
+    if env_model:
+        default_raw = env_model
+    elif target_prof is not None and target_prof.default_model and target_prof.default_model.strip():
+        default_raw = target_prof.default_model.strip()
+    elif target_prof is not None and target_prof.type == "free":
+        default_raw = DEFAULT_FREE_MODEL
+    else:
+        default_raw = DEFAULT_FALLBACK_MODEL
+
+    default_candidates = parse_model_candidates(default_raw)
+    primary_default = default_candidates[0] if default_candidates else "Neon"
+
+    ordered: list[tuple[str, str]] = []
+    seen: set[str] = set()
+
+    def _add(raw: str | None, source: str) -> None:
+        for cand in parse_model_candidates(raw):
+            key = cand.casefold()
+            if key not in seen:
+                seen.add(key)
+                ordered.append((cand, source))
+
+    _add(env_model, "env")
+    if target_prof is not None:
+        _add(target_prof.default_model, "profile")
+    for pname, prof in cfg.profiles.items():
+        if pname != target_name:
+            _add(prof.default_model, "profile")
+    _add(DEFAULT_FALLBACK_MODEL, "builtin")
+    _add(DEFAULT_FREE_MODEL, "builtin")
+
+    models = [
+        {
+            "id": mid,
+            "name": mid,
+            "default": mid.casefold() == primary_default.casefold(),
+            "source": src,
+        }
+        for mid, src in ordered
+    ]
+    return {
+        "profile": target_name,
+        "profile_type": target_prof.type if target_prof is not None else None,
+        "default_model": primary_default,
+        "default_candidates": default_candidates,
+        "models": models,
+    }

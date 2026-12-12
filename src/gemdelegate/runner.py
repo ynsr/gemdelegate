@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import datetime
 import math
 import os
+import signal
 import sys
+import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple, TextIO
@@ -19,7 +22,7 @@ from .acceptance import build_acceptance_retry_prompt, run_acceptance_commands
 from .approvals import ApprovalTracker
 from .backend import AskResponse, GeminiBackend, PlaywrightBackend
 from .config import ApprovalMode, Config, ProfileConfig, TaskDelivery, TypingMode
-from .errors import GemdelegateError
+from .errors import GemdelegateError, SignalTerminated
 from .locking import active_slot_count
 from .model_match import DEFAULT_FALLBACK_MODEL, DEFAULT_FREE_MODEL, excerpt_text
 from .pacing import enforce_pacing
@@ -33,6 +36,7 @@ from .task_queue import (
     TaskReport,
     build_inline_prompt,
     build_wakeup_prompt,
+    cancel_task,
     check_gembridge_health,
     enqueue_task,
     read_task_report,
@@ -88,6 +92,32 @@ def _utc_iso() -> str:
     return datetime.datetime.now(datetime.UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
+def resolve_task_ttl_s(
+    cfg_ttl_s: int,
+    effective_timeout_s: float,
+    cli_task_ttl_s: int | None = None,
+) -> int:
+    if cli_task_ttl_s is not None:
+        return int(cli_task_ttl_s)
+    return max(int(cfg_ttl_s), math.ceil(effective_timeout_s) + 60)
+
+
+@contextlib.contextmanager
+def _signal_guard() -> Iterator[None]:
+    if threading.current_thread() is not threading.main_thread() or not hasattr(signal, "SIGTERM"):
+        yield
+        return
+
+    def _handler(signum: int, _frame: object) -> None:
+        raise SignalTerminated(signum)
+
+    prev = signal.signal(signal.SIGTERM, _handler)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, prev)
+
+
 @dataclass(frozen=True)
 class _TurnContext:
     cfg: Config
@@ -97,6 +127,7 @@ class _TurnContext:
     active_tz: str
     model: str | None
     timeout_s: float | None
+    task_ttl_s: int
     use_headed: bool
     tracker: ApprovalTracker
     use_mcp: bool
@@ -104,6 +135,8 @@ class _TurnContext:
     no_nudge: bool
     repo_path: str | None
     dump_dom: Path | None
+    on_start: Callable[[str | None, str, str, str | None, str | None], None] | None
+    on_task: Callable[[str, int], None] | None
     on_delta: Callable[[str], None] | None
     t0: float
 
@@ -118,6 +151,7 @@ def _run_turn(
     is_continuation: bool = False,
     include_mention: bool = True,
     warn_workspace: bool = False,
+    attempt: int = 0,
 ) -> AskResult:
     """Execute one Gemini turn (MCP task enqueue/poll/nudge or DOM fallback) with halt & partial-stream handling."""
     emitted_any = False
@@ -144,7 +178,7 @@ def _run_turn(
             raw_prompt,
             repo_path=repo_p,
             workspace_roots=ctx.cfg.mcp.workspace_roots,
-            ttl_s=ctx.cfg.mcp.task_ttl_s,
+            ttl_s=ctx.task_ttl_s,
             max_prompt_bytes=ctx.cfg.mcp.max_prompt_bytes if is_pull else None,
         )
         if warn_workspace and repo_p is not None and not task.workspace_matched:
@@ -183,7 +217,24 @@ def _run_turn(
 
         on_poll_cb = _poll_task
 
-    enforce_pacing(ctx.acquired.name, ctx.model, ctx.cfg.pacing, reserve=True)
+    if attempt == 0 and ctx.on_start is not None:
+        ctx.on_start(
+            ctx.model,
+            ctx.acquired.name,
+            ctx.acquired.profile.type,
+            ctx.repo_path,
+            task.task_id if task is not None else None,
+        )
+    elif attempt > 0 and task is not None and ctx.on_task is not None:
+        ctx.on_task(task.task_id, attempt)
+
+    try:
+        enforce_pacing(ctx.acquired.name, ctx.model, ctx.cfg.pacing, reserve=True)
+    except (KeyboardInterrupt, SignalTerminated):
+        if task is not None:
+            with contextlib.suppress(ValueError, OSError):
+                cancel_task(task.task_id, reason="signal")
+        raise
     try:
         ans = asyncio.run(
             ctx.be.ask(
@@ -215,6 +266,11 @@ def _run_turn(
                 **({"dump_dom_dir": ctx.dump_dom} if ctx.dump_dom is not None else {}),
             )
         )
+    except (KeyboardInterrupt, SignalTerminated):
+        if task is not None:
+            with contextlib.suppress(ValueError, OSError):
+                cancel_task(task.task_id, reason="signal")
+        raise
     except GemdelegateError as exc:
         if exc.code in HALT_ERROR_CODES:
             halt_profile(
@@ -293,6 +349,7 @@ def execute_ask(
     cli_timezone: str | None = None,
     refresh_timezone: bool = False,
     timeout_s: float | None = None,
+    task_ttl_s: int | None = None,
     headed: bool | None = None,
     allow_dom_fallback: bool = False,
     pull_task: bool = False,
@@ -307,15 +364,22 @@ def execute_ask(
     backend: GeminiBackend | None = None,
     geoip_transport: httpx.BaseTransport | None = None,
     hub_transport: httpx.BaseTransport | None = None,
-    on_start: Callable[[str | None, str, str, str | None], None] | None = None,
+    on_start: Callable[[str | None, str, str, str | None, str | None], None] | None = None,
+    on_task: Callable[[str, int], None] | None = None,
     on_delta: Callable[[str], None] | None = None,
 ) -> AskResult:
     t0 = time.monotonic()
-    if continue_session and chat_url:
+    if timeout_s is not None and (not math.isfinite(timeout_s) or timeout_s <= 0):
         raise GemdelegateError(
             "INVALID_INPUT",
-            "--continue and --chat-url are mutually exclusive",
-            "pass either --continue or --chat-url, not both",
+            "timeout_s must be > 0",
+            "pass a positive number of seconds to --timeout",
+        )
+    if task_ttl_s is not None and task_ttl_s <= 0:
+        raise GemdelegateError(
+            "INVALID_INPUT",
+            "task_ttl_s must be > 0",
+            "pass a positive number of seconds to --task-ttl",
         )
     if acceptance_timeout_s is not None and (math.isnan(acceptance_timeout_s) or acceptance_timeout_s <= 0):
         raise GemdelegateError(
@@ -351,128 +415,138 @@ def execute_ask(
 
     acquired = resolve_and_acquire_profile(cfg, profile_name=profile_name)
     be: GeminiBackend | None = None
-    try:
-        proxy_url = resolve_proxy_url(cli_proxy, acquired.profile, cfg)
-        verify_proxy_running(proxy_url, timeout_s=cfg.proxy.connect_timeout_s)
-        expected_tz = resolve_expected_timezone(cli_timezone, acquired.profile, cfg)
-        expected_country = resolve_expected_country(acquired.profile, cfg)
-        tz_res = verify_timezone(
-            proxy_url,
-            expected_tz,
-            cfg,
-            expected_country=expected_country,
-            refresh=refresh_timezone,
-            transport=geoip_transport,
-        )
-        use_headed = cfg.browser.headed_default if headed is None else headed
-        model = resolve_model(cli_model, acquired.profile)
-        if on_start is not None:
-            on_start(model, acquired.name, acquired.profile.type, prepared.repo_path)
+    with _signal_guard():
+        try:
+            proxy_url = resolve_proxy_url(cli_proxy, acquired.profile, cfg)
+            verify_proxy_running(proxy_url, timeout_s=cfg.proxy.connect_timeout_s)
+            expected_tz = resolve_expected_timezone(cli_timezone, acquired.profile, cfg)
+            expected_country = resolve_expected_country(acquired.profile, cfg)
+            tz_res = verify_timezone(
+                proxy_url,
+                expected_tz,
+                cfg,
+                expected_country=expected_country,
+                refresh=refresh_timezone,
+                transport=geoip_transport,
+            )
+            use_headed = cfg.browser.headed_default if headed is None else headed
+            model = resolve_model(cli_model, acquired.profile)
 
-        effective_chat_url = chat_url
-        is_continuation = False
-        include_mention = True
+            effective_chat_url = chat_url
+            is_continuation = False
+            include_mention = True
 
-        if continue_session:
-            saved = load_session(acquired.name, prepared.repo_path)
-            if saved is None:
-                raise GemdelegateError(
-                    "INVALID_INPUT",
-                    f"no saved chat session found for profile '{acquired.name}'",
-                    "run without --continue first to create a saved chat session",
-                )
-            effective_chat_url = saved.chat_url
-            is_continuation = True
-            expected_mention = cfg.mcp.app_mention.strip() or "@Gembridge"
-            if saved.mentioned_app and saved.mentioned_app.strip().lower() == expected_mention.lower():
+            if continue_session and chat_url:
+                effective_chat_url = chat_url
+                is_continuation = True
                 include_mention = False
+            elif continue_session:
+                saved = load_session(acquired.name, prepared.repo_path)
+                if saved is None:
+                    raise GemdelegateError(
+                        "INVALID_INPUT",
+                        f"no saved chat session found for profile '{acquired.name}'",
+                        "run without --continue first to create a saved chat session",
+                    )
+                effective_chat_url = saved.chat_url
+                is_continuation = True
+                expected_mention = cfg.mcp.app_mention.strip() or "@Gembridge"
+                if saved.mentioned_app and saved.mentioned_app.strip().lower() == expected_mention.lower():
+                    include_mention = False
 
-        effective_typing_mode: TypingMode = "insert" if use_mcp else cfg.limits.typing_mode
-        be = backend or PlaywrightBackend(
-            cfg.selectors,
-            pace_after_click_s=cfg.limits.pace_after_click_s,
-            typing_mode=effective_typing_mode,
-            type_delay_ms=cfg.limits.type_delay_ms,
-        )
-        effective_delivery: TaskDelivery = "pull" if pull_task else cfg.mcp.task_delivery
-        tracker = ApprovalTracker(cfg.approvals, cli_override=approval_mode)
-        turn_ctx = _TurnContext(
-            cfg=cfg,
-            be=be,
-            acquired=acquired,
-            proxy_url=proxy_url,
-            active_tz=tz_res.active_tz,
-            model=model,
-            timeout_s=timeout_s,
-            use_headed=use_headed,
-            tracker=tracker,
-            use_mcp=use_mcp,
-            task_delivery=effective_delivery,
-            no_nudge=no_nudge,
-            repo_path=prepared.repo_path,
-            dump_dom=dump_dom,
-            on_delta=on_delta,
-            t0=t0,
-        )
-        result = _run_turn(
-            turn_ctx,
-            raw_prompt=prepared.raw_prompt,
-            dom_prompt=prepared.final_prompt,
-            turn_chat_url=effective_chat_url,
-            is_continuation=is_continuation,
-            include_mention=include_mention,
-            warn_workspace=True,
-        )
+            effective_timeout = timeout_s if timeout_s is not None else float(cfg.limits.timeout_s)
+            effective_ttl = resolve_task_ttl_s(cfg.mcp.task_ttl_s, effective_timeout, task_ttl_s)
 
-        if not acceptance or result.status != "ok":
-            return result
-
-        accept_cwd = Path(prepared.repo_path) if prepared.repo_path else (cwd or Path.cwd())
-        max_retries = cfg.mcp.acceptance_retries if acceptance_retries is None else max(0, acceptance_retries)
-        acc_timeout = cfg.mcp.acceptance_timeout_s if acceptance_timeout_s is None else acceptance_timeout_s
-        attempts = 0
-        while True:
-            attempts += 1
-            acc_res = run_acceptance_commands(acceptance, cwd=accept_cwd, timeout_s=acc_timeout)
-            if acc_res.passed:
-                return result._replace(
-                    elapsed_ms=int((time.monotonic() - t0) * 1000),
-                    completed_at=_utc_iso(),
-                    acceptance_passed=True,
-                    acceptance_attempts=attempts,
-                )
-            if attempts > max_retries:
-                return result._replace(
-                    elapsed_ms=int((time.monotonic() - t0) * 1000),
-                    completed_at=_utc_iso(),
-                    status="acceptance_failed",
-                    acceptance_passed=False,
-                    acceptance_attempts=attempts,
-                )
-            retry_prompt = build_acceptance_retry_prompt(
-                prepared.raw_prompt,
-                acc_res,
-                attempt=attempts,
-                max_attempts=max_retries,
+            effective_typing_mode: TypingMode = "insert" if use_mcp else cfg.limits.typing_mode
+            be = backend or PlaywrightBackend(
+                cfg.selectors,
+                pace_after_click_s=cfg.limits.pace_after_click_s,
+                typing_mode=effective_typing_mode,
+                type_delay_ms=cfg.limits.type_delay_ms,
+            )
+            effective_delivery: TaskDelivery = "pull" if pull_task else cfg.mcp.task_delivery
+            tracker = ApprovalTracker(cfg.approvals, cli_override=approval_mode)
+            turn_ctx = _TurnContext(
+                cfg=cfg,
+                be=be,
+                acquired=acquired,
+                proxy_url=proxy_url,
+                active_tz=tz_res.active_tz,
+                model=model,
+                timeout_s=timeout_s,
+                task_ttl_s=effective_ttl,
+                use_headed=use_headed,
+                tracker=tracker,
+                use_mcp=use_mcp,
+                task_delivery=effective_delivery,
+                no_nudge=no_nudge,
+                repo_path=prepared.repo_path,
+                dump_dom=dump_dom,
+                on_start=on_start,
+                on_task=on_task,
+                on_delta=on_delta,
+                t0=t0,
             )
             result = _run_turn(
                 turn_ctx,
-                raw_prompt=retry_prompt,
-                dom_prompt=retry_prompt,
-                turn_chat_url=result.chat_url or effective_chat_url,
-                fallback_chat_url=result.chat_url,
-                is_continuation=True,
-                include_mention=False,
+                raw_prompt=prepared.raw_prompt,
+                dom_prompt=prepared.final_prompt,
+                turn_chat_url=effective_chat_url,
+                is_continuation=is_continuation,
+                include_mention=include_mention,
+                warn_workspace=True,
             )
-            if result.status == "completed_unreported":
-                return result._replace(
-                    acceptance_passed=False,
-                    acceptance_attempts=attempts,
+
+            if not acceptance or result.status != "ok":
+                return result
+
+            accept_cwd = Path(prepared.repo_path) if prepared.repo_path else (cwd or Path.cwd())
+            max_retries = cfg.mcp.acceptance_retries if acceptance_retries is None else max(0, acceptance_retries)
+            acc_timeout = cfg.mcp.acceptance_timeout_s if acceptance_timeout_s is None else acceptance_timeout_s
+            attempts = 0
+            while True:
+                attempts += 1
+                acc_res = run_acceptance_commands(acceptance, cwd=accept_cwd, timeout_s=acc_timeout)
+                if acc_res.passed:
+                    return result._replace(
+                        elapsed_ms=int((time.monotonic() - t0) * 1000),
+                        completed_at=_utc_iso(),
+                        acceptance_passed=True,
+                        acceptance_attempts=attempts,
+                    )
+                if attempts > max_retries:
+                    return result._replace(
+                        elapsed_ms=int((time.monotonic() - t0) * 1000),
+                        completed_at=_utc_iso(),
+                        status="acceptance_failed",
+                        acceptance_passed=False,
+                        acceptance_attempts=attempts,
+                    )
+                retry_prompt = build_acceptance_retry_prompt(
+                    prepared.raw_prompt,
+                    acc_res,
+                    attempt=attempts,
+                    max_attempts=max_retries,
                 )
-    finally:
-        acquired.lease.release()
-        if be is not None and not cfg.browser.keep_alive:
-            be.shutdown_if_idle(acquired.profile_dir, acquired.profile.max_concurrency)
+                result = _run_turn(
+                    turn_ctx,
+                    raw_prompt=retry_prompt,
+                    dom_prompt=retry_prompt,
+                    turn_chat_url=result.chat_url or effective_chat_url,
+                    fallback_chat_url=result.chat_url,
+                    is_continuation=True,
+                    include_mention=False,
+                    attempt=attempts,
+                )
+                if result.status == "completed_unreported":
+                    return result._replace(
+                        acceptance_passed=False,
+                        acceptance_attempts=attempts,
+                    )
+        finally:
+            acquired.lease.release()
+            if be is not None and not cfg.browser.keep_alive:
+                be.shutdown_if_idle(acquired.profile_dir, acquired.profile.max_concurrency)
 
 
 def execute_status(

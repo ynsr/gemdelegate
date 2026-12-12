@@ -186,23 +186,22 @@ class TestContinueRunnerAndCli:
         assert exc_info.value.code == "INVALID_INPUT"
         assert exc_info.value.hint.strip() != ""
 
-    def test_continue_and_chat_url_mutually_exclusive(
+    def test_continue_and_chat_url_combined_uses_targeted_url(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         cfg = _make_cfg(tmp_path, monkeypatch, mcp_enabled=False)
-        be = FakeBackend()
-        with pytest.raises(GemdelegateError) as exc_info:
-            execute_ask(
-                cfg,
-                prompt_arg="hello",
-                no_prefix=True,
-                continue_session=True,
-                chat_url="https://gemini.google.com/app/abc123",
-                backend=be,
-                geoip_transport=_mock_geoip_transport(),
-            )
-        assert exc_info.value.code == "INVALID_INPUT"
-        assert exc_info.value.exit_code == 2
+        be = FakeBackend(chat_url="https://gemini.google.com/app/abc123")
+        res = execute_ask(
+            cfg,
+            prompt_arg="hello",
+            no_prefix=True,
+            continue_session=True,
+            chat_url="https://gemini.google.com/app/abc123",
+            backend=be,
+            geoip_transport=_mock_geoip_transport(),
+        )
+        assert res.chat_url == "https://gemini.google.com/app/abc123"
+        assert be.calls[0]["is_continuation"] is True
 
     def test_save_then_continue_reuses_url_and_omits_mention(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -249,15 +248,63 @@ class TestContinueRunnerAndCli:
         assert "gmd__report_task_done" in be2.calls[0]["prompt"]
         assert "gmd__get_pending_task" not in be2.calls[0]["prompt"]
 
-    def test_cli_continue_flag_mutually_exclusive_with_chat_url(
+    def test_cli_continue_flag_accepted_with_chat_url(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        from gemdelegate.runner import AskResult
+
         monkeypatch.setenv("GEMDELEGATE_CONFIG_DIR", str(tmp_path / "cfg"))
         monkeypatch.setenv("GEMDELEGATE_DATA_DIR", str(tmp_path / "data"))
         monkeypatch.setenv("GEMDELEGATE_STATE_DIR", str(tmp_path / "state"))
+        seen: dict[str, object] = {}
+
+        def _fake_ask(_cfg: Config, **kwargs: object) -> AskResult:
+            seen.update(kwargs)
+            return AskResult(
+                response="ok",
+                model="Neon",
+                profile="work",
+                profile_type="paid",
+                chat_url="https://gemini.google.com/app/abc123",
+                repo_path=None,
+                elapsed_ms=5,
+                completed_at="2026-12-12T00:00:00Z",
+            )
+
+        monkeypatch.setattr("gemdelegate.cli.execute_ask", _fake_ask)
         runner = CliRunner()
         res = runner.invoke(
             app,
             ["ask", "hello", "--continue", "--chat-url", "https://gemini.google.com/app/abc123"],
         )
-        assert res.exit_code != 0
+        assert res.exit_code == 0
+        assert seen["continue_session"] is True
+        assert seen["chat_url"] == "https://gemini.google.com/app/abc123"
+
+
+def test_continue_with_chat_url_skips_mention_and_does_not_require_saved_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = _make_cfg(tmp_path, monkeypatch, mcp_enabled=True)
+    captured: dict[str, object] = {}
+
+    class _CapBackend(FakeBackend):
+        async def ask(self, **kwargs):
+            captured.update(kwargs)
+            report_task_done(kwargs["task_id"], outcome="completed", summary="continued")
+            return await super().ask(**kwargs)
+
+    url = "https://gemini.google.com/app/thread999"
+    res = execute_ask(
+        cfg,
+        prompt_arg="follow up",
+        chat_url=url,
+        continue_session=True,
+        backend=_CapBackend(),
+        geoip_transport=_mock_geoip_transport(),
+        hub_transport=_mock_hub_transport(),
+    )
+    assert res.outcome == "completed"
+    assert captured["chat_url"] == url
+    assert captured["is_continuation"] is True
+    assert "@Gembridge" not in str(captured["prompt"])

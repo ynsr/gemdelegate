@@ -35,6 +35,7 @@ from .safety import (
 PROFILE_COLUMNS = [
     "name",
     "type",
+    "default",
     "default_model",
     "max_concurrency",
     "enabled",
@@ -118,6 +119,7 @@ def profile_list(
             {
                 "name": name,
                 "type": prof.type,
+                "default": name == cfg.default_profile,
                 "default_model": prof.default_model or "",
                 "max_concurrency": prof.max_concurrency,
                 "enabled": prof.enabled,

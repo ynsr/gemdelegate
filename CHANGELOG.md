@@ -9,3 +9,4 @@
 - Add `--acceptance` host verification commands with bounded retries (`--acceptance-retries`, `--acceptance-timeout`) and exit code 8 on failure.
 - Add `gmd task status` and `gmd task cancel` commands to inspect and cancel queued tasks.
 - Expand `gmd doctor` to check MCP config registration, tunnel/funnel reachability, and English Gemini UI language.
+- Add streaming task IDs, signal cleanup, 30-minute TTL alignment, --chat-url --continue, --strict-outcome, and offline model discovery [5]

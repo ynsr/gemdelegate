@@ -38,6 +38,7 @@ def emit_stream_start(
     profile_type: str,
     repo_path: str | None,
     fmt: str,
+    task_id: str | None = None,
     stdout: TextIO | None = None,
 ) -> None:
     out = stdout or sys.stdout
@@ -48,6 +49,26 @@ def emit_stream_start(
             "profile": profile,
             "profile_type": profile_type,
             "repo_path": repo_path,
+            "task_id": task_id,
+            "started_at": _utc_now(),
+        }
+        out.write(json.dumps(payload) + "\n")
+        out.flush()
+
+
+def emit_stream_task(
+    *,
+    task_id: str,
+    attempt: int,
+    fmt: str,
+    stdout: TextIO | None = None,
+) -> None:
+    out = stdout or sys.stdout
+    if fmt == "jsonl":
+        payload = {
+            "type": "task",
+            "task_id": task_id,
+            "attempt": attempt,
             "started_at": _utc_now(),
         }
         out.write(json.dumps(payload) + "\n")

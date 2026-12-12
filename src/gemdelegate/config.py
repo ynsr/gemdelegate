@@ -132,7 +132,7 @@ class McpConfig(pydantic.BaseModel):
     task_delivery: TaskDelivery = "inline"
     app_mention: str = "@Gembridge"
     gembridge_health_url: str = "http://127.0.0.1:8787/health"
-    task_ttl_s: int = 600
+    task_ttl_s: int = 1800
     max_prompt_bytes: int = 44_000
     workspace_roots: dict[str, str] = pydantic.Field(
         default_factory=lambda: {"": "~/projects", "@dev": "~/dev"}

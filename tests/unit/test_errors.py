@@ -1,11 +1,18 @@
+import signal
+
 from gemdelegate.errors import (
     EXIT_ERROR,
     EXIT_NEEDS_HUMAN,
     EXIT_NETWORK,
     EXIT_PARTIAL,
     EXIT_RATE_LIMITED,
+    EXIT_SIGINT,
+    EXIT_SIGTERM,
+    EXIT_TASK_BLOCKED,
+    EXIT_TASK_FAILED,
     EXIT_USAGE,
     GemdelegateError,
+    SignalTerminated,
     exit_code_for,
 )
 
@@ -30,3 +37,18 @@ def test_error_to_dict():
     assert err.to_dict() == {
         "error": {"code": "ACCOUNT_MISMATCH", "message": "wrong account", "hint": "run gmd login"}
     }
+
+
+def test_task_outcome_exit_codes_and_signal_terminated() -> None:
+    assert EXIT_TASK_BLOCKED == 9
+    assert EXIT_TASK_FAILED == 10
+    assert EXIT_SIGINT == 130
+    assert EXIT_SIGTERM == 143
+    assert exit_code_for("TASK_BLOCKED") == 9
+    assert exit_code_for("TASK_FAILED") == 10
+
+    exc = SignalTerminated(signal.SIGTERM)
+    assert isinstance(exc, BaseException)
+    assert not isinstance(exc, Exception)
+    assert exc.signum == signal.SIGTERM
+    assert exc.exit_code == 128 + int(signal.SIGTERM)

@@ -30,7 +30,7 @@ def register_cli_help_catalog() -> None:
                 "Exit codes:",
                 "0=success | 1=error | 2=usage/config | 3=network/proxy | 4=partial"
                 " | 5=needs_human(halt,no-rotate) | 6=rate_limited(halt,no-rotate)"
-                " | 7=completed_unreported | 8=acceptance_failed | 13=gate_mismatch.",
+                " | 7=completed_unreported | 8=acceptance_failed | 9=task_blocked | 10=task_failed | 13=gate_mismatch.",
             ),
         ),
         group_meta={
@@ -58,9 +58,10 @@ def register_cli_help_catalog() -> None:
                 safety=("mutates-remote",),
                 key_flags=(
                     "--file/-f/--prompt-file, --repo/--repo-path, --profile/-p,"
-                    " --model/-m/--web-model, --continue, --headed/--headless, --allow-dom-fallback, --pull-task,"
-                    " --approval-mode, --no-nudge, --acceptance, --acceptance-retries, --acceptance-timeout,"
-                    " --stream, --dump-dom, --output/-o, --json"
+                    " --model/-m/--web-model, --chat-url, --continue, --task-ttl, --headed/--headless,"
+                    " --allow-dom-fallback, --pull-task, --approval-mode, --no-nudge, --acceptance,"
+                    " --acceptance-retries, --acceptance-timeout, --stream, --strict-outcome,"
+                    " --dump-dom, --output/-o, --json"
                 ),
                 constraints=(
                     "MCP inline mode by default (--pull-task for pull mode); --allow-dom-fallback only on MCP hub"
@@ -70,6 +71,13 @@ def register_cli_help_catalog() -> None:
                     "gemdelegate ask 'Hello'",
                     "gemdelegate ask --prompt-file prompt.txt --output json",
                 ),
+            ),
+            "models": HelpMeta(
+                summary="List configured and built-in Gemini Web model choices (offline).",
+                panel="Core",
+                safety=("read-only",),
+                key_flags="--profile/-p, --output/-o, --json",
+                examples=("gmd models --json",),
             ),
             "login": HelpMeta(
                 summary="Open a headed browser to authenticate a profile.",
