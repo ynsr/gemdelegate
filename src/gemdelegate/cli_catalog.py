@@ -58,13 +58,14 @@ def register_cli_help_catalog() -> None:
                 safety=("mutates-remote",),
                 key_flags=(
                     "--file/-f/--prompt-file, --repo/--repo-path, --profile/-p,"
-                    " --model/-m/--web-model, --chat-url, --continue, --task-ttl, --headed/--headless,"
-                    " --allow-dom-fallback, --pull-task, --approval-mode, --no-nudge, --acceptance,"
+                    " --model/-m/--web-model, --mode, --thinking-level, --chat-url, --continue,"
+                    " --task-ttl, --headed/--headless,"
+                    " --allow-dom-fallback, --approval-mode, --no-nudge, --acceptance,"
                     " --acceptance-retries, --acceptance-timeout, --stream, --strict-outcome,"
                     " --dump-dom, --output/-o, --json"
                 ),
                 constraints=(
-                    "MCP inline mode by default (--pull-task for pull mode); --allow-dom-fallback only on MCP hub"
+                    "MCP inline mode via Browser UI; --allow-dom-fallback only on MCP hub"
                     " errors. Never switch profiles on exit 5 or 6."
                 ),
                 examples=(
@@ -118,10 +119,10 @@ def register_cli_help_catalog() -> None:
                 examples=("gemdelegate schema",),
             ),
             "mcp-stdio": HelpMeta(
-                summary="Run the 2-tool stdio MCP server for GemBridge Local MCP Hub.",
+                summary="Run the 2-tool stdio MCP server (report_task_progress, report_task_done) for GemBridge.",
                 panel="Core",
                 safety=("mutates-local",),
-                constraints="Stdio JSON-RPC 2.0 loop for GemBridge; logs to stderr only; 44 KB prompt cap.",
+                constraints="Stdio JSON-RPC 2.0 loop for GemBridge; logs to stderr only; 15m sliding task TTL.",
                 examples=("gmd mcp-stdio",),
             ),
             "setup": HelpMeta(
@@ -208,7 +209,7 @@ def register_cli_help_catalog() -> None:
                 examples=("gmd task status", "gmd task status abc12345 --json"),
             ),
             "task cancel": HelpMeta(
-                summary="Cancel a pending or claimed MCP task.",
+                summary="Cancel a pending MCP task.",
                 safety=("mutates-local", "idempotent"),
                 required="<task_id>",
                 key_flags="--reason, --json",

@@ -4,6 +4,7 @@ import pytest
 
 from gemdelegate.config import (
     Config,
+    LimitsConfig,
     McpConfig,
     ProfileConfig,
     add_profile,
@@ -215,5 +216,38 @@ def test_save_config_sets_0600_permissions(monkeypatch, tmp_path):
     assert (saved.stat().st_mode & 0o777) == 0o600
 
 
-def test_mcp_default_task_ttl_is_30_minutes() -> None:
-    assert McpConfig().task_ttl_s == 1800
+def test_mcp_default_task_ttl_is_15_minutes() -> None:
+    assert McpConfig().task_ttl_s == 900
+
+
+def test_new_default_timeouts_delays_and_mode() -> None:
+    cfg = Config()
+    assert cfg.limits.timeout_s == 900
+    assert cfg.limits.page_load_timeout_s == 120
+    assert cfg.limits.max_task_duration_s == 0
+    assert cfg.limits.submit_delay_min_s == 1.0
+    assert cfg.limits.submit_delay_max_s == 2.0
+    assert cfg.limits.default_mode == "task"
+    assert cfg.mcp.task_ttl_s == 900
+    assert cfg.mcp.worker_skill_path == ""
+
+
+def test_limits_submit_delay_and_page_load_validation() -> None:
+    with pytest.raises(ValueError, match="submit_delay_min_s"):
+        LimitsConfig(submit_delay_min_s=2.5, submit_delay_max_s=1.5)
+    with pytest.raises(ValueError, match="page_load_timeout_s"):
+        LimitsConfig(page_load_timeout_s=0)
+    with pytest.raises(ValueError, match="max_task_duration_s"):
+        LimitsConfig(max_task_duration_s=-1)
+
+
+def test_removed_mcp_keys_fail_with_config_error(monkeypatch, tmp_path) -> None:
+    cfg_dir = tmp_path / "cfg"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    cfg_file = cfg_dir / "config.toml"
+    cfg_file.write_text('[mcp]\ntask_delivery = "pull"\nmax_prompt_bytes = 44000\n', encoding="utf-8")
+    monkeypatch.setenv("GEMDELEGATE_CONFIG_DIR", str(cfg_dir))
+    with pytest.raises(GemdelegateError) as exc_info:
+        load_config()
+    assert exc_info.value.code == "CONFIG_ERROR"
+    assert str(cfg_file) in exc_info.value.message

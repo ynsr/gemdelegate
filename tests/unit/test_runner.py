@@ -394,12 +394,9 @@ def test_execute_ask_mcp_unavailable_and_allow_dom_fallback_safety(monkeypatch, 
         t.join(timeout=1.0)
 
 
-def test_execute_ask_inline_large_prompt_and_pull_task_override(monkeypatch, tmp_path):
+def test_execute_ask_inline_large_prompt(monkeypatch, tmp_path):
     import re
 
-    from typer.testing import CliRunner
-
-    from gemdelegate.cli import app
     from gemdelegate.task_queue import report_task_done
 
     monkeypatch.setenv("GEMDELEGATE_STATE_DIR", str(tmp_path / "state"))
@@ -422,7 +419,7 @@ def test_execute_ask_inline_large_prompt_and_pull_task_override(monkeypatch, tmp
             assert m is not None
             report_task_done(m.group(1), outcome="completed", summary="ok")
 
-        # 1. Default inline mode accepts >44 KB prompt without hitting GemBridge pull cap
+        # Inline mode accepts >44 KB prompt without hitting any MCP pull cap
         big_prompt = "x" * 45_000
         fb_big = FakeBackend(chunks=["DOM"], on_ask=_auto_report)
         res_big = execute_ask(
@@ -436,73 +433,6 @@ def test_execute_ask_inline_large_prompt_and_pull_task_override(monkeypatch, tmp
         assert res_big.status == "ok"
         assert big_prompt in fb_big.calls[0]["prompt"]
         assert "gmd__get_pending_task" not in fb_big.calls[0]["prompt"]
-
-        # 2. pull_task=True uses gmd__get_pending_task and enforces 44 KB cap
-        fb_pull = FakeBackend(chunks=["DOM"], on_ask=_auto_report)
-        res_pull = execute_ask(
-            cfg,
-            prompt_arg="Short pull task",
-            cwd=tmp_path,
-            pull_task=True,
-            backend=fb_pull,
-            geoip_transport=tz_t,
-            hub_transport=hub_ok,
-        )
-        assert res_pull.status == "ok"
-        assert "gmd__get_pending_task" in fb_pull.calls[0]["prompt"]
-        assert "Short pull task" not in fb_pull.calls[0]["prompt"]
-
-        with pytest.raises(GemdelegateError) as exc_big_pull:
-            execute_ask(
-                cfg,
-                prompt_arg=big_prompt,
-                cwd=tmp_path,
-                pull_task=True,
-                backend=fb_pull,
-                geoip_transport=tz_t,
-                hub_transport=hub_ok,
-            )
-        assert exc_big_pull.value.code == "INVALID_INPUT"
-
-        # 3. cfg.mcp.task_delivery = "pull" also selects pull mode
-        cfg.mcp.task_delivery = "pull"
-        fb_cfg_pull = FakeBackend(chunks=["DOM"], on_ask=_auto_report)
-        res_cfg_pull = execute_ask(
-            cfg,
-            prompt_arg="Config pull task",
-            cwd=tmp_path,
-            backend=fb_cfg_pull,
-            geoip_transport=tz_t,
-            hub_transport=hub_ok,
-        )
-        assert res_cfg_pull.status == "ok"
-        assert "gmd__get_pending_task" in fb_cfg_pull.calls[0]["prompt"]
-
-        # 4. CLI --pull-task flag wiring
-        captured: list[bool] = []
-
-        def _fake_execute_ask(_cfg: Config, **kwargs):
-            from gemdelegate.runner import AskResult
-
-            captured.append(bool(kwargs.get("pull_task")))
-            return AskResult(
-                response="ok",
-                model="pro",
-                profile="mcp3",
-                profile_type="paid",
-                chat_url="https://gemini.google.com/app/1",
-                repo_path=None,
-                elapsed_ms=10,
-                completed_at="2026-01-01T00:00:00Z",
-            )
-
-        monkeypatch.setattr("gemdelegate.cli.execute_ask", _fake_execute_ask)
-        runner = CliRunner()
-        r1 = runner.invoke(app, ["ask", "hi"])
-        r2 = runner.invoke(app, ["ask", "hi", "--pull-task"])
-        assert r1.exit_code == 0
-        assert r2.exit_code == 0
-        assert captured == [False, True]
     finally:
         stop.set()
         t.join(timeout=1.0)
@@ -703,3 +633,285 @@ def test_execute_ask_rejects_non_positive_task_ttl(tmp_path, monkeypatch) -> Non
     with pytest.raises(GemdelegateError) as exc:
         execute_ask(cfg, prompt_arg="hi", task_ttl_s=0)
     assert exc.value.code == "INVALID_INPUT"
+
+
+def test_execute_ask_worker_skill_ui_mode_and_timeout_marks_failed(monkeypatch, tmp_path) -> None:
+    import re
+
+    from gemdelegate.session import load_session
+    from gemdelegate.task_queue import get_task, report_task_done
+
+    monkeypatch.setenv("GEMDELEGATE_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setenv("GEMDELEGATE_STATE_DIR", str(tmp_path / "state"))
+    port, t, stop = _start_socks5_ok()
+    try:
+        pdir = tmp_path / "data" / "profiles" / "mcp4"
+        cfg = Config(
+            default_profile="mcp4",
+            profiles={"mcp4": ProfileConfig(type="paid", user_data_dir=str(pdir))},
+        )
+        cfg.proxy.url = f"socks5://127.0.0.1:{port}"
+        cfg.pacing.min_delay_s = 0.0
+        tz_t = httpx.MockTransport(
+            lambda _req: httpx.Response(200, json={"ip": "1.2.3.4", "timezone": "America/New_York"})
+        )
+        hub_ok = httpx.MockTransport(lambda _req: httpx.Response(200, json={"status": "ok"}))
+
+        def _auto_report(sent: str) -> None:
+            m = re.search(r'task_id="([^"]+)"', sent)
+            assert m is not None
+            report_task_done(m.group(1), outcome="completed", summary="ok")
+
+        # 1. Initial turn embeds worker skill + No human approvals, forwards ui_mode="chat"
+        fb = FakeBackend(chunks=["DOM"], on_ask=_auto_report)
+        res = execute_ask(
+            cfg,
+            prompt_arg="Initial task",
+            cwd=tmp_path,
+            ui_mode="chat",
+            backend=fb,
+            geoip_transport=tz_t,
+            hub_transport=hub_ok,
+        )
+        assert res.status == "ok"
+        assert fb.calls[0]["ui_mode"] == "chat"
+        assert "No human approvals are needed." in fb.calls[0]["prompt"]
+        assert "GemBridge" in fb.calls[0]["prompt"]
+
+        saved = load_session("mcp4", str(tmp_path))
+        assert saved is not None
+        assert saved.ui_mode == "chat"
+
+        # 2. --continue without ui_mode reuses saved.ui_mode="chat" and omits full skill
+        fb2 = FakeBackend(chunks=["DOM"], on_ask=_auto_report)
+        execute_ask(
+            cfg,
+            prompt_arg="Follow up",
+            cwd=tmp_path,
+            continue_session=True,
+            backend=fb2,
+            geoip_transport=tz_t,
+            hub_transport=hub_ok,
+        )
+        assert fb2.calls[0]["ui_mode"] == "chat"
+        assert "Gemini Web Autonomous Delegation Rules" not in fb2.calls[0]["prompt"]
+
+        # 3. RESPONSE_TIMEOUT marks task failed
+        captured_tid: list[str] = []
+
+        def _capture_tid(sent: str) -> None:
+            m = re.search(r'task_id="([^"]+)"', sent)
+            assert m is not None
+            captured_tid.append(m.group(1))
+
+        fb_to = FakeBackend(
+            chunks=[],
+            on_ask=_capture_tid,
+            fail_after_chunks=GemdelegateError("RESPONSE_TIMEOUT", "timed out", "increase --timeout"),
+        )
+        with pytest.raises(GemdelegateError) as exc_to:
+            execute_ask(
+                cfg,
+                prompt_arg="Slow task",
+                cwd=tmp_path,
+                backend=fb_to,
+                geoip_transport=tz_t,
+                hub_transport=hub_ok,
+            )
+        assert exc_to.value.code == "RESPONSE_TIMEOUT"
+        rec = get_task(captured_tid[0])
+        assert rec is not None
+        assert rec.status == "failed"
+        assert rec.fail_reason == "inactivity timeout"
+
+        # 4. _check_progress_activity, _on_dom_activity throttling (low monotonic clock), and timeout race
+        progress_events: list[tuple[str, float, str, int | None]] = []
+        touch_calls: list[str] = []
+        mono_t = [5.0]  # low monotonic clock (< 30.0) to verify first delta touches immediately
+
+        monkeypatch.setattr("gemdelegate.runner.time.monotonic", lambda: mono_t[0])
+        orig_touch = __import__("gemdelegate.task_queue", fromlist=["touch_task_activity"]).touch_task_activity
+
+        def _spy_touch(tid: str, **kw):
+            touch_calls.append(tid)
+            return orig_touch(tid, **kw)
+
+        monkeypatch.setattr("gemdelegate.runner.touch_task_activity", _spy_touch)
+
+        class _CallbackBackend(FakeBackend):
+            async def ask(self, **kwargs):
+                tid = kwargs["task_id"]
+                assert tid is not None
+                on_act = kwargs["on_activity_check"]
+                on_dom = kwargs["on_dom_activity"]
+                assert on_act is not None and on_dom is not None
+
+                # First DOM delta at t=5.0 touches immediately
+                on_dom()
+                # Second DOM delta at t=15.0 is throttled (< 30s)
+                mono_t[0] = 15.0
+                on_dom()
+                # Third DOM delta at t=40.0 touches again (>= 30s)
+                mono_t[0] = 40.0
+                on_dom()
+
+                # Progress report triggers on_activity_check -> on_progress callback
+                from gemdelegate.task_queue import report_task_progress
+
+                assert on_act() is False
+                report_task_progress(
+                    tid, progress_percent=50.0, status_summary="Halfway", estimated_remaining_seconds=60
+                )
+                assert on_act() is True
+                assert on_act() is False  # already seen
+
+                # Simulate race: task reported done just before RESPONSE_TIMEOUT is raised
+                report_task_done(tid, outcome="completed", summary="raced done")
+                raise GemdelegateError("RESPONSE_TIMEOUT", "raced timeout", "retry")
+
+        with pytest.raises(GemdelegateError) as exc_race:
+            execute_ask(
+                cfg,
+                prompt_arg="Callback test",
+                cwd=tmp_path,
+                backend=_CallbackBackend(),
+                geoip_transport=tz_t,
+                hub_transport=hub_ok,
+                on_progress=lambda tid, pct, summ, eta: progress_events.append((tid, pct, summ, eta)),
+            )
+        assert exc_race.value.code == "RESPONSE_TIMEOUT"
+        assert len(touch_calls) == 2
+        assert len(progress_events) == 1
+        assert progress_events[0][1:] == (50.0, "Halfway", 60)
+    finally:
+        stop.set()
+        t.join(timeout=1.0)
+
+
+def test_resolve_model_and_thinking_level_for_chat_and_task() -> None:
+    from gemdelegate.config import Config, ProfileConfig
+    from gemdelegate.runner import resolve_model, resolve_thinking_level
+
+    cfg = Config()
+    free_p = ProfileConfig(type="free")
+    paid_p = ProfileConfig(type="paid")
+    paid_custom = ProfileConfig(type="paid", default_model="4 Hydrogen", default_thinking_level="high")
+
+    # Free + Chat: model is fixed to Auto -> skip selection (None), no thinking level
+    assert resolve_model(None, free_p, env={}, ui_mode="chat") is None
+    assert resolve_model("Neon", free_p, env={}, ui_mode="chat") is None
+    assert resolve_thinking_level("high", free_p, cfg, ui_mode="chat") is None
+
+    # Free + Task: unchanged default Hydrogen, no thinking level
+    assert resolve_model(None, free_p, env={}, ui_mode="task") == "Hydrogen"
+    assert resolve_thinking_level("high", free_p, cfg, ui_mode="task") is None
+
+    # Paid + Chat: default Neon + Medium thinking level, overridable by profile and CLI
+    assert resolve_model(None, paid_p, env={}, ui_mode="chat") == "Neon"
+    assert resolve_thinking_level(None, paid_p, cfg, ui_mode="chat") == "medium"
+    assert resolve_model(None, paid_custom, env={}, ui_mode="chat") == "4 Hydrogen"
+    assert resolve_thinking_level(None, paid_custom, cfg, ui_mode="chat") == "high"
+    assert resolve_thinking_level("low", paid_custom, cfg, ui_mode="chat") == "low"
+
+    # Paid + Task: unchanged default Neon, Hydrogen; no thinking level
+    assert resolve_model(None, paid_p, env={}, ui_mode="task") == "Neon, Hydrogen"
+    assert resolve_thinking_level("low", paid_p, cfg, ui_mode="task") is None
+
+
+def test_select_thinking_level_already_selected_and_submenu() -> None:
+    import asyncio
+
+    from gemdelegate.model_match import select_thinking_level
+
+    class _FakeBtn:
+        def __init__(self, text: str, aria: str = "") -> None:
+            self.text = text
+            self.aria = aria
+            self.clicks = 0
+
+        async def inner_text(self) -> str:
+            return self.text
+
+        async def get_attribute(self, name: str) -> str:
+            return self.aria if name == "aria-label" else ""
+
+        async def is_visible(self) -> bool:
+            return True
+
+    class _FakeLoc:
+        def __init__(self, items: list[_FakeBtn]) -> None:
+            self._items = items
+
+        async def count(self) -> int:
+            return len(self._items)
+
+        def nth(self, idx: int) -> _FakeBtn:
+            return self._items[idx]
+
+    class _FakePage:
+        def __init__(self, options: list[_FakeBtn]) -> None:
+            self._options = options
+
+        def locator(self, _sel: str) -> _FakeLoc:
+            return _FakeLoc(self._options)
+
+    # 1. Already Medium -> no click
+    picker_med = _FakeBtn("Neon\nMedium", "Open mode picker, currently Neon Medium")
+    clicked: list[str] = []
+
+    async def _first_vis_already(_page, sels, timeout_ms=0):
+        return picker_med if "picker" in sels else None
+
+    async def _click(el):
+        clicked.append(el.text)
+
+    async def _enabled(_el):
+        return True
+
+    asyncio.run(
+        select_thinking_level(
+            _FakePage([]),
+            "medium",
+            picker_selectors=("picker",),
+            trigger_selectors=("trigger",),
+            option_selectors=("opt",),
+            first_visible=_first_vis_already,
+            click_and_pace=_click,
+            is_option_enabled=_enabled,
+        )
+    )
+    assert clicked == []
+
+    # 2. Currently Low -> opens picker, clicks Thinking level, clicks Medium, updates picker
+    picker_low = _FakeBtn("Neon\nLow", "Open mode picker, currently Neon Low")
+    trigger = _FakeBtn("Thinking level")
+    opt_low = _FakeBtn("Low\nFast and efficient")
+    opt_med = _FakeBtn("Medium\nBalanced depth")
+    opt_high = _FakeBtn("High\nExtra thorough")
+
+    async def _first_vis_switch(_page, sels, timeout_ms=0):
+        if "picker" in sels:
+            return picker_low
+        if "trigger" in sels:
+            return trigger
+        return opt_med
+
+    async def _click_switch(el):
+        clicked.append(el.text.splitlines()[0])
+        if el is opt_med:
+            picker_low.text = "Neon\nMedium"
+            picker_low.aria = "Open mode picker, currently Neon Medium"
+
+    asyncio.run(
+        select_thinking_level(
+            _FakePage([opt_low, opt_med, opt_high]),
+            "medium",
+            picker_selectors=("picker",),
+            trigger_selectors=("trigger",),
+            option_selectors=("opt",),
+            first_visible=_first_vis_switch,
+            click_and_pace=_click_switch,
+            is_option_enabled=_enabled,
+        )
+    )
+    assert clicked == ["Neon", "Thinking level", "Medium"]

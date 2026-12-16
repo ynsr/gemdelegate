@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sys
 from collections.abc import Callable
 from typing import Any, TextIO, cast
@@ -10,29 +11,31 @@ from typing import Any, TextIO, cast
 from filelock import Timeout
 
 from . import __version__
-from .task_queue import TaskOutcome, claim_task, report_task_done
+from .task_queue import TaskOutcome, report_task_done, report_task_progress
 
 PROTOCOL_VERSION = "2024-11-05"
 
 TOOLS: list[dict[str, Any]] = [
     {
-        "name": "get_pending_task",
-        "description": "Fetch and claim a single-use pending gemdelegate task by task_id.",
+        "name": "report_task_progress",
+        "description": (
+            "Report in-flight task progress every ~10 minutes to reset the 15-minute inactivity timeout."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "task_id": {
-                    "type": "string",
-                    "description": "Single-use task identifier from the wake-up prompt.",
-                }
+                "task_id": {"type": "string"},
+                "progress_percent": {"type": "number", "minimum": 0, "maximum": 100},
+                "status_summary": {"type": "string"},
+                "estimated_remaining_seconds": {"type": "integer", "minimum": 0},
             },
-            "required": ["task_id"],
+            "required": ["task_id", "progress_percent", "status_summary"],
             "additionalProperties": False,
         },
         "annotations": {
-            "readOnlyHint": True,
+            "readOnlyHint": False,
             "destructiveHint": False,
-            "idempotentHint": False,
+            "idempotentHint": True,
             "openWorldHint": False,
         },
     },
@@ -77,24 +80,45 @@ def _dispatch_tool_call(
 
     now = now_fn() if now_fn is not None else None
 
-    if tool_name == "get_pending_task":
+    if tool_name == "report_task_progress":
         task_id = arguments.get("task_id")
+        progress_percent = arguments.get("progress_percent")
+        status_summary = arguments.get("status_summary")
+        estimated_remaining_seconds = arguments.get("estimated_remaining_seconds")
         if not isinstance(task_id, str) or not task_id.strip():
             return _tool_result("missing required string argument: task_id", is_error=True)
+        if (
+            isinstance(progress_percent, bool)
+            or not isinstance(progress_percent, (int, float))
+            or not math.isfinite(float(progress_percent))
+            or float(progress_percent) < 0.0
+            or float(progress_percent) > 100.0
+        ):
+            return _tool_result("progress_percent must be a finite number between 0 and 100", is_error=True)
+        if not isinstance(status_summary, str):
+            return _tool_result("missing required string argument: status_summary", is_error=True)
+        if estimated_remaining_seconds is not None and (
+            isinstance(estimated_remaining_seconds, bool)
+            or not isinstance(estimated_remaining_seconds, int)
+            or estimated_remaining_seconds < 0
+        ):
+            return _tool_result("estimated_remaining_seconds must be an integer >= 0", is_error=True)
         try:
-            rec = claim_task(task_id.strip(), now=now)
+            prog = report_task_progress(
+                task_id.strip(),
+                progress_percent=float(progress_percent),
+                status_summary=status_summary,
+                estimated_remaining_seconds=estimated_remaining_seconds,
+                now=now,
+            )
         except (ValueError, OSError, Timeout) as exc:
             return _tool_result(str(exc), is_error=True)
         return _tool_result(
             {
-                "task_id": rec.task_id,
-                "repo_path": rec.repo_path,
-                "workspace_hint": rec.workspace_hint,
-                "prompt": rec.prompt,
-                "instructions": (
-                    f'When finished, call gmd__report_task_done with task_id="{rec.task_id}", '
-                    'outcome ("completed"|"blocked"|"failed"), summary, changed_files, and commands_run.'
-                ),
+                "ok": True,
+                "task_id": task_id.strip(),
+                "progress_percent": prog.progress_percent,
+                "reported_at": prog.reported_at,
             }
         )
 

@@ -94,7 +94,7 @@ Example Caddy site block on the VPS (assuming backhaul bound to `127.0.0.1:8787`
 A private-only VPN (WireGuard without a public ingress node, Tailscale Serve without Funnel, OpenVPN, or LAN-only addresses) **cannot work by itself** for Gemini Web MCP integration.
 
 - Your local browser talks to `gemini.google.com`, which runs on Google's servers.
-- When Gemini calls `@Gembridge` tools (`gmd__get_pending_task`, `gmd__report_task_done`, or workspace tools), **Google's servers** initiate the HTTPS requests to your MCP URL.
+- When Gemini calls `@Gembridge` tools (`gmd__report_task_progress`, `gmd__report_task_done`, or workspace tools), **Google's servers** initiate the HTTPS requests to your MCP URL.
 - Private tailnet/RFC1918 addresses are unreachable from Google's infrastructure unless paired with a public ingress proxy (Options A–D).
 
 ---

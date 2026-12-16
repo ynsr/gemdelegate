@@ -310,6 +310,37 @@ def test_ask_allow_dom_fallback_and_mcp_stdio_command(monkeypatch, tmp_path):
     assert json.loads(res_mcp.stdout.strip()) == {"jsonrpc": "2.0", "id": 1, "result": {}}
 
 
+def test_ask_mode_chat_flag_and_help_budget(monkeypatch, tmp_path) -> None:
+    from gemdelegate import cli as cli_mod
+    from gemdelegate.runner import AskResult
+
+    monkeypatch.setenv("GEMDELEGATE_CONFIG_DIR", str(tmp_path / "cfg"))
+    seen_modes: list[str | None] = []
+
+    def _fake_ask(cfg, **kwargs):
+        seen_modes.append(kwargs.get("ui_mode"))
+        return AskResult(
+            response="ok",
+            model=None,
+            profile="work",
+            profile_type="paid",
+            chat_url="https://gemini.google.com/app/1",
+            repo_path=None,
+            elapsed_ms=1,
+            completed_at="2026-12-11T00:00:00Z",
+        )
+
+    monkeypatch.setattr(cli_mod, "execute_ask", _fake_ask)
+    res = runner.invoke(app, ["ask", "--mode", "chat", "Hello"])
+    assert res.exit_code == 0, res.output
+    assert seen_modes == ["chat"]
+
+    help_res = runner.invoke(app, ["ask", "--help"])
+    assert help_res.exit_code == 0
+    assert len(help_res.stdout.splitlines()) <= 55
+    assert len(help_res.stdout) <= 4500
+
+
 def test_cli_help_budgets():
     """Root, group, and leaf --help outputs stay within AGENTS.md budgets."""
     root_res = runner.invoke(app, ["--help"])
@@ -365,3 +396,36 @@ def test_inspect_dom_help_contract():
     meta = json.loads(res_json.stdout)
     assert meta["safety"] == ["mutates-local"]
     assert "read-only" not in meta["safety"]
+
+
+def test_ask_stream_json_emits_progress_event(monkeypatch, tmp_path) -> None:
+    from gemdelegate import cli as cli_mod
+    from gemdelegate.runner import AskResult
+
+    monkeypatch.setenv("GEMDELEGATE_CONFIG_DIR", str(tmp_path / "cfg"))
+
+    def _fake_ask(cfg, **kwargs):
+        cb = kwargs.get("on_progress")
+        assert cb is not None
+        cb("t-prog-1", 40.0, "Running tests", 120)
+        return AskResult(
+            response="done",
+            model=None,
+            profile="work",
+            profile_type="paid",
+            chat_url="https://gemini.google.com/app/1",
+            repo_path=None,
+            elapsed_ms=5,
+            completed_at="2026-12-16T00:00:00Z",
+        )
+
+    monkeypatch.setattr(cli_mod, "execute_ask", _fake_ask)
+    res = runner.invoke(app, ["ask", "--stream", "--json", "Hello"])
+    assert res.exit_code == 0, res.output
+    events = [json.loads(line) for line in res.stdout.splitlines() if line.strip()]
+    prog_events = [e for e in events if e.get("type") == "progress"]
+    assert len(prog_events) == 1
+    assert prog_events[0]["task_id"] == "t-prog-1"
+    assert prog_events[0]["progress_percent"] == 40.0
+    assert prog_events[0]["status_summary"] == "Running tests"
+    assert prog_events[0]["estimated_remaining_seconds"] == 120

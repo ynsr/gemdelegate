@@ -22,12 +22,20 @@ task_app = typer.Typer(
 
 
 def _task_row(rec: TaskRecord) -> dict[str, Any]:
+    prog = rec.progress
     return {
         "task_id": rec.task_id,
         "status": rec.status,
+        "progress": f"{prog.progress_percent:g}%" if prog is not None else "",
+        "status_summary": prog.status_summary if prog is not None else "",
+        "eta_s": (
+            ""
+            if (prog is None or prog.estimated_remaining_seconds is None)
+            else str(prog.estimated_remaining_seconds)
+        ),
         "repo_path": rec.repo_path or "",
         "outcome": rec.report.outcome if rec.report is not None else "",
-        "cancel_reason": rec.cancel_reason,
+        "reason": rec.fail_reason or rec.cancel_reason,
     }
 
 
@@ -74,7 +82,7 @@ def task_cancel_cmd(
     as_json: JsonFlag = False,
     no_color: NoColor = False,
 ) -> None:
-    """Cancel a pending or claimed MCP task."""
+    """Cancel a pending MCP task."""
     try:
         rec = cancel_task(task_id, reason=reason)
     except ValueError as exc:

@@ -1,11 +1,11 @@
 # GemBridge Local MCP Hub Setup & M7 Supervised Live Test Protocol
 
-`gemdelegate` (`gmd`) integrates with [`GemBridge`](https://github.com/mingzi206-gh/GemBridge) using inline prompt delivery by default (with an optional 2-tool pull mode via `--pull-task` or `[mcp] task_delivery = "pull"`):
+`gemdelegate` (`gmd`) integrates with [`GemBridge`](https://github.com/mingzi206-gh/GemBridge) using Browser-UI inline prompt delivery:
 
-1. `gmd ask` registers a task in the local task queue (`state_dir()/tasks/<task_id>.json`) and sends the full prompt (plus `@Gembridge`, mapped `Workspace:` hint, and `gmd__report_task_done` instructions) directly in Gemini Web. In pull mode (`--pull-task`), it instead sends a short wake-up prompt (`<= 44,000` bytes) and Gemini fetches the prompt via `gmd__get_pending_task`.
+1. `gmd ask` registers a task in the local task queue (`state_dir()/tasks/<task_id>.json`) and sends the full prompt (plus `@Gembridge`, mapped `Workspace:` hint, bundled autonomous worker skill with `"No human approvals are needed."`, and `gmd__report_task_progress` / `gmd__report_task_done` instructions) directly in Gemini Web.
 2. Gemini Web invokes `GemBridge` over OAuth 2.1 + public HTTPS (see [tunnels.md](tunnels.md)).
-3. `GemBridge`'s Local MCP Hub (**Direct** mode) bridges `gmd mcp-stdio` as server `gmd`, exposing `gmd__get_pending_task` and `gmd__report_task_done`.
-4. `gmd` handles `@Gembridge` approval cards (M5b), receives the structured completion report from `report_task_done` (or falls back to DOM settle if unreported), and emits the result (`untrusted=true`).
+3. `GemBridge`'s Local MCP Hub (**Direct** mode) bridges `gmd mcp-stdio` as server `gmd`, exposing `gmd__report_task_progress` and `gmd__report_task_done`.
+4. `gmd` handles `@Gembridge` approval cards (M5b), slides the 15-minute inactivity timeout on `report_task_progress` heartbeats or DOM activity, receives the structured completion report from `report_task_done` (or falls back to DOM settle if unreported), and emits the result (`untrusted=true`).
 
 ---
 
@@ -24,13 +24,11 @@
    ```text
    http://127.0.0.1:8787/ui
    ```
-4. Navigate to **Local MCP Hub** → click **Scan local MCPs** → import `gmd` in **Direct** mode (so Gemini sees tools directly as `gmd__get_pending_task` and `gmd__report_task_done`).
+4. Navigate to **Local MCP Hub** → click **Scan local MCPs** → import `gmd` in **Direct** mode (so Gemini sees tools directly as `gmd__report_task_progress` and `gmd__report_task_done`).
 5. Save/reload the hub and verify the two tools appear:
-   - `gmd__get_pending_task` (`readOnlyHint=true`, `destructiveHint=false`, `idempotentHint=false`, `openWorldHint=false`)
+   - `gmd__report_task_progress` (`readOnlyHint=false`, `destructiveHint=false`, `idempotentHint=true`, `openWorldHint=false`)
    - `gmd__report_task_done` (`readOnlyHint=false`, `destructiveHint=false`, `idempotentHint=true`, `openWorldHint=false`)
 6. In Gemini Web (`@Gembridge` connected app settings), click **Sync schema**.
-
-> **Payload cap note:** `GemBridge` (`mcp_hub.py`) caps bridged stdio tool output at **48 KB per block / 64 KB total**. In pull mode (`--pull-task` / `task_delivery = "pull"`), `gemdelegate` enforces a default `44,000`-byte prompt limit (`[mcp].max_prompt_bytes`) so claimed task payloads stay comfortably inside that limit. Default inline mode bypasses GemBridge on input and is not subject to this 44 KB cap.
 
 ---
 
@@ -41,11 +39,10 @@ Configure `GemBridge` with `~/projects` as the primary workspace and `~/dev` as 
 ```toml
 [mcp]
 enabled = true
-task_delivery = "inline"
 app_mention = "@Gembridge"
 gembridge_health_url = "http://127.0.0.1:8787/health"
-task_ttl_s = 600
-max_prompt_bytes = 44000
+task_ttl_s = 900
+worker_skill_path = ""
 
 [mcp.workspace_roots]
 "" = "~/projects"
@@ -138,17 +135,12 @@ Review the per-field report (`task_mode_button`, `composer`, `send_button`, `mod
    ```
    - **Pass criteria:** Card is clicked automatically after `click_delay_ms`, `approvals_audit.jsonl` records `click_always` for `Gembridge`, and `result.status == "ok"`.
 
-#### T6 — Payload Size Cap (Pull Mode) & `report_task_done`
-1. Verify local rejection of oversized prompt (>44,000 bytes) in pull mode before any browser call:
-   ```bash
-   python3 -c 'print("x" * 45000)' | gmd ask --profile <dev-profile> --pull-task --json
-   ```
-   - **Pass criteria:** Fails immediately with `INVALID_INPUT` (no browser prompt sent; daily prompt budget not consumed).
-2. Run a normal workspace task under `~/dev` (`@dev`) to verify workspace mapping and `report_task_done`:
+#### T6 — Workspace Mapping & `report_task_done`
+1. Run a normal workspace task under `~/dev` (`@dev`) to verify workspace mapping and `report_task_done`:
    ```bash
    gmd ask --profile <dev-profile> --repo ~/dev/<test-repo> --json "Summarize the README in 2 bullets and report via report_task_done."
    ```
-   - **Pass criteria:** JSON output contains `status: "ok"`, `outcome: "completed"`, non-empty `task_id`, `summary`, and `untrusted: true`. Re-querying the same `task_id` via `get_pending_task` is rejected (single-use claim).
+   - **Pass criteria:** JSON output contains `status: "ok"`, `outcome: "completed"`, non-empty `task_id`, `summary`, and `untrusted: true`. Re-reporting the same `task_id` via `report_task_done` is rejected (single-use completion).
 
 #### T7 — Signed-In Account DOM Verification
 1. Verify normal signed-in run passes `verify_account_identity` (`.identity.json` matches DOM email).

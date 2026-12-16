@@ -29,7 +29,7 @@ from .cli_profile import (
     profile_app,
 )
 from .cli_task import task_app
-from .config import ApprovalMode, Config, load_config
+from .config import ApprovalMode, Config, ThinkingLevel, UiMode, load_config
 from .doctor import run_doctor
 from .dom_inspect import render_text
 from .errors import (
@@ -51,6 +51,7 @@ from .output import (
     emit_records,
     emit_stream_delta,
     emit_stream_done,
+    emit_stream_progress,
     emit_stream_start,
     emit_stream_task,
     resolve_output_format,
@@ -73,6 +74,17 @@ class ApprovalModeArg(StrEnum):
     always_allow = "always_allow"
     allow_once = "allow_once"
     manual = "manual"
+
+
+class UiModeArg(StrEnum):
+    task = "task"
+    chat = "chat"
+
+
+class ThinkingLevelArg(StrEnum):
+    low = "low"
+    medium = "medium"
+    high = "high"
 
 
 app = typer.Typer(
@@ -179,10 +191,14 @@ def ask_cmd(
         bool,
         typer.Option("--allow-dom-fallback", help="Fall back to direct DOM mode if GemBridge MCP hub is unavailable"),
     ] = False,
-    pull_task: Annotated[
-        bool,
-        typer.Option("--pull-task", help="Deliver prompt via gmd__get_pending_task instead of inline"),
-    ] = False,
+    mode: Annotated[
+        UiModeArg | None,
+        typer.Option("--mode", help="Gemini Web UI mode (task|chat)"),
+    ] = None,
+    thinking_level: Annotated[
+        ThinkingLevelArg | None,
+        typer.Option("--thinking-level", help="Paid Chat thinking level (low|medium|high; default: medium)"),
+    ] = None,
     approval_mode: Annotated[
         ApprovalModeArg | None,
         typer.Option("--approval-mode", help="MCP approval card policy (always_allow|allow_once|manual)"),
@@ -235,6 +251,16 @@ def ask_cmd(
             seq += 1
             emit_stream_delta(chunk, seq=seq, fmt=fmt)
 
+    def _on_progress(tid: str, pct: float, summary: str, eta: int | None) -> None:
+        if stream:
+            emit_stream_progress(
+                task_id=tid,
+                progress_percent=pct,
+                status_summary=summary,
+                estimated_remaining_seconds=eta,
+                fmt=fmt,
+            )
+
     result = execute_ask(
         cfg,
         prompt_arg=prompt,
@@ -253,7 +279,8 @@ def ask_cmd(
         task_ttl_s=task_ttl,
         headed=headed,
         allow_dom_fallback=allow_dom_fallback,
-        pull_task=pull_task,
+        ui_mode=cast(UiMode, mode.value) if mode is not None else None,
+        thinking_level=cast(ThinkingLevel, thinking_level.value) if thinking_level is not None else None,
         approval_mode=cast(ApprovalMode, approval_mode.value) if approval_mode is not None else None,
         no_nudge=no_nudge,
         acceptance=acceptance,
@@ -263,6 +290,7 @@ def ask_cmd(
         on_start=_on_start if stream else None,
         on_task=_on_task if stream else None,
         on_delta=_on_delta if stream else None,
+        on_progress=_on_progress if stream else None,
     )
     if stream:
         emit_stream_done(result, fmt=fmt)

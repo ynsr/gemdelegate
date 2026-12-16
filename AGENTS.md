@@ -19,8 +19,8 @@ All default tests pass offline — Playwright and HTTP are mocked; live tests ar
 3. `cli_catalog.py` & `cli_help.py` — Command metadata catalog, plain-text `full` help, Rich `compact` help, and `--help-json` rendering.
 4. `config.py` — Pydantic v2 config & profile models (`ProxyConfig`, `BrowserConfig`, `PacingConfig`, `LimitsConfig`, `McpConfig`, `ApprovalsConfig`, `SelectorsConfig`) under `GEMDELEGATE_CONFIG_DIR`.
 5. `backend.py`, `browser_cdp.py`, `selectors.py` & `dom_extract.py` — Long-lived single-tab Chrome/Chromium/Brave subprocess + Playwright CDP attach (`connect_over_cdp`), DOM selectors, and stdlib HTML-to-Markdown response extraction.
-6. `runner.py` & `prompt.py` — Prompt loading/repo context assembly, MCP inline/pull-mode vs `--allow-dom-fallback` orchestration, and pool slot acquisition.
-7. `task_queue.py` & `mcp_stdio.py` — Atomic per-task JSON queue (`<=44 KB`, workspace root mapping, GemBridge health probe) and stdlib JSON-RPC 2.0 `stdio` MCP server (`get_pending_task`, `report_task_done`).
+6. `runner.py` & `prompt.py` — Prompt loading/repo context assembly, Browser-UI inline MCP delivery (Task/Chat mode) vs `--allow-dom-fallback` orchestration, and pool slot acquisition.
+7. `task_queue.py` & `mcp_stdio.py` — Atomic per-task JSON queue (15m sliding TTL, workspace root mapping, bundled worker skill, GemBridge health probe) and stdlib JSON-RPC 2.0 `stdio` MCP server (`report_task_progress`, `report_task_done`).
 8. `approvals.py` & `safety.py` — Fail-closed MCP approval card policy engine + JSONL audit log, identity markers (`.identity.json`), persistent halts (`.halted.json`), and manual rotation audit log.
 9. `pacing.py`, `pool.py` & `locking.py` — Deterministic fixed pacing (`min_delay_s`, `daily_cap`, `model_cooldown_s`, no jitter), profile pool selection, and file-backed concurrency/browser locks.
 10. `dom_inspect.py` & `inspect_runner.py` — `gmd inspect-dom` (read-only, headed CDP, 0 prompts; identity verified before DOM read) and `ask --dump-dom`: HTML sanitizer, semantic selector ranking (reject nth-child/#id/`_ngcontent`), `[selectors]` TOML renderer, atomic `--write-config` merge, 0600/0700 dump helper.

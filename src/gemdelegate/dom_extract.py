@@ -317,10 +317,60 @@ async def is_mode_toggle_active(el: Any) -> bool:
     return False
 
 
-async def ensure_task_mode(
+async def read_composer_text(composer: Any) -> str:
+    """Read normalized text from a Gemini composer (contenteditable or textarea)."""
+    text = ""
+    if hasattr(composer, "inner_text"):
+        with contextlib.suppress(Exception):
+            raw = await composer.inner_text()
+            if isinstance(raw, str):
+                text = raw.strip()
+    if not text and hasattr(composer, "input_value"):
+        with contextlib.suppress(Exception):
+            raw = await composer.input_value()
+            if isinstance(raw, str):
+                text = raw.strip()
+    return text
+
+
+async def prepare_composer_prompt(
     page: Any,
-    selectors: tuple[str, ...],
+    composer: Any,
+    prompt: str,
     *,
+    click_and_pace: Any,
+    input_prompt: Any,
+) -> str:
+    """Check existing composer text: insert if empty, reuse if identical, replace if different."""
+    existing = await read_composer_text(composer)
+    target = prompt.strip()
+    if not existing:
+        await click_and_pace(composer)
+        await input_prompt(page, composer, prompt)
+        return "inserted"
+    if existing == target:
+        await click_and_pace(composer)
+        return "reused"
+    await click_and_pace(composer)
+    cleared = False
+    if hasattr(composer, "fill"):
+        with contextlib.suppress(Exception):
+            await composer.fill("")
+            cleared = True
+    if not cleared and hasattr(page, "keyboard"):
+        with contextlib.suppress(Exception):
+            await page.keyboard.press("ControlOrMeta+a")
+            await page.keyboard.press("Backspace")
+    await input_prompt(page, composer, prompt)
+    return "replaced"
+
+
+async def ensure_ui_mode(
+    page: Any,
+    mode: str,
+    *,
+    task_selectors: tuple[str, ...],
+    chat_selectors: tuple[str, ...],
     first_visible: Any,
     required: bool = True,
     verify_timeout_s: float = 2.0,
@@ -328,20 +378,30 @@ async def ensure_task_mode(
     pace_after_click_s: float = 0.0,
     sleep_fn: Any = None,
 ) -> bool:
-    """Ensure Gemini Web is in Task mode (not Chat mode) before sending a prompt; fail closed when required."""
+    """Ensure Gemini Web is in the requested UI mode ('task' or 'chat'); fail closed when required."""
     import asyncio
     import time
 
     from .errors import GemdelegateError
 
     _sleep = sleep_fn if sleep_fn is not None else asyncio.sleep
-    btn = await first_visible(page, selectors, timeout_ms=15000 if required else 1000)
+    target_is_chat = mode == "chat"
+    selectors = chat_selectors if target_is_chat else task_selectors
+    label = "Chat" if target_is_chat else "Task"
+    config_key = "selectors.chat_mode_button" if target_is_chat else "selectors.task_mode_button"
+
+    btn = await first_visible(page, selectors, timeout_ms=15000 if (required and not target_is_chat) else 2000)
     if btn is None:
+        if target_is_chat:
+            # Accounts without the Task/Chat segmented toggle are already in Chat mode.
+            task_btn = await first_visible(page, task_selectors, timeout_ms=1000)
+            if task_btn is None:
+                return True
         if required:
             raise GemdelegateError(
                 "GATE_MISMATCH",
-                "could not locate Gemini Task mode toggle",
-                "verify Task mode is available on this account or override selectors.task_mode_button in config.toml",
+                f"could not locate Gemini {label} mode toggle",
+                f"verify {label} mode is available on this account or override {config_key} in config.toml",
             )
         return False
     if await is_mode_toggle_active(btn):
@@ -358,8 +418,8 @@ async def ensure_task_mode(
         if required:
             raise GemdelegateError(
                 "GATE_MISMATCH",
-                f"failed to click Gemini Task mode toggle: {exc}",
-                "verify Task mode in the headed window or override selectors.task_mode_button in config.toml",
+                f"failed to click Gemini {label} mode toggle: {exc}",
+                f"verify {label} mode in the headed window or override {config_key} in config.toml",
             ) from exc
         return False
     if pace_after_click_s > 0:
@@ -378,7 +438,33 @@ async def ensure_task_mode(
     if required:
         raise GemdelegateError(
             "GATE_MISMATCH",
-            "Gemini Task mode toggle did not activate after click",
-            "verify Task mode in the headed window or override selectors.task_mode_button in config.toml",
+            f"Gemini {label} mode toggle did not activate after click",
+            f"verify {label} mode in the headed window or override {config_key} in config.toml",
         )
     return False
+
+
+async def ensure_task_mode(
+    page: Any,
+    selectors: tuple[str, ...],
+    *,
+    first_visible: Any,
+    required: bool = True,
+    verify_timeout_s: float = 2.0,
+    verify_poll_s: float = 0.1,
+    pace_after_click_s: float = 0.0,
+    sleep_fn: Any = None,
+) -> bool:
+    """Ensure Gemini Web is in Task mode (not Chat mode) before sending a prompt; fail closed when required."""
+    return await ensure_ui_mode(
+        page,
+        "task",
+        task_selectors=selectors,
+        chat_selectors=(),
+        first_visible=first_visible,
+        required=required,
+        verify_timeout_s=verify_timeout_s,
+        verify_poll_s=verify_poll_s,
+        pace_after_click_s=pace_after_click_s,
+        sleep_fn=sleep_fn,
+    )

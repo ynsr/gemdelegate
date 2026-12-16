@@ -7,13 +7,10 @@ import stat
 import httpx
 import pytest
 
-from gemdelegate.errors import GemdelegateError
 from gemdelegate.task_queue import (
     MAX_REPORT_SUMMARY_BYTES,
     build_inline_prompt,
-    build_wakeup_prompt,
     check_gembridge_health,
-    claim_task,
     enqueue_task,
     map_repo_to_gembridge_path,
     read_task_report,
@@ -21,7 +18,7 @@ from gemdelegate.task_queue import (
 )
 
 
-def test_enqueue_claim_report_lifecycle_and_permissions(tmp_path):
+def test_enqueue_report_lifecycle_and_permissions(tmp_path):
     projects = tmp_path / "projects"
     repo = projects / "personal" / "gemdelegate"
     repo.mkdir(parents=True)
@@ -43,14 +40,6 @@ def test_enqueue_claim_report_lifecycle_and_permissions(tmp_path):
     assert stat.S_IMODE(task_dir.stat().st_mode) == 0o700
     assert stat.S_IMODE(task_file.stat().st_mode) == 0o600
 
-    claimed = claim_task(rec.task_id, now=1010.0)
-    assert claimed.status == "claimed"
-    assert claimed.prompt == "Fix bug #42"
-
-    # Single-use claim: replay must be rejected
-    with pytest.raises(ValueError, match="already claimed"):
-        claim_task(rec.task_id, now=1011.0)
-
     rep = report_task_done(
         rec.task_id,
         outcome="completed",
@@ -68,10 +57,6 @@ def test_enqueue_claim_report_lifecycle_and_permissions(tmp_path):
     assert polled is not None
     assert polled.summary == "Fixed bug #42"
 
-    # Claiming after report must also be rejected
-    with pytest.raises(ValueError, match="already reported"):
-        claim_task(rec.task_id, now=1025.0)
-
 
 def test_task_ttl_expiry_and_missing_task(tmp_path):
     rec = enqueue_task(
@@ -82,34 +67,20 @@ def test_task_ttl_expiry_and_missing_task(tmp_path):
         now=2000.0,
     )
     with pytest.raises(ValueError, match="expired"):
-        claim_task(rec.task_id, now=2061.0)
-
-    with pytest.raises(ValueError, match="expired"):
         report_task_done(rec.task_id, outcome="completed", summary="late", now=2061.0)
 
     with pytest.raises(ValueError, match="not found"):
-        claim_task("deadbeef1234", now=2005.0)
+        report_task_done("deadbeef1234", outcome="completed", summary="missing", now=2005.0)
 
     assert read_task_report("../etc/passwd") is None
 
 
-def test_enqueue_prompt_size_cap_and_summary_truncation(tmp_path):
+def test_enqueue_large_prompt_and_summary_truncation(tmp_path):
     oversized = "x" * 44_001
-    with pytest.raises(GemdelegateError) as exc_info:
-        enqueue_task(
-            oversized,
-            repo_path=None,
-            workspace_roots={},
-            max_prompt_bytes=44_000,
-        )
-    assert exc_info.value.code == "INVALID_INPUT"
-
-    # max_prompt_bytes=None (inline mode) bypasses the 44 KB MCP pull cap
     rec_large = enqueue_task(
         oversized,
         repo_path=None,
         workspace_roots={},
-        max_prompt_bytes=None,
         now=2999.0,
     )
     assert len(rec_large.prompt) == 44_001
@@ -144,13 +115,7 @@ def test_map_repo_to_gembridge_path_deepest_root_and_unmatched(tmp_path):
     assert mapped == str(outside.resolve())
 
 
-def test_wakeup_prompt_and_gembridge_health():
-    prompt = build_wakeup_prompt("abc12345", "@Gembridge")
-    assert "@Gembridge" in prompt
-    assert 'task_id="abc12345"' in prompt
-    assert "gmd__get_pending_task" in prompt
-    assert "gmd__report_task_done" in prompt
-
+def test_gembridge_health():
     ok_t = httpx.MockTransport(lambda _req: httpx.Response(200, json={"status": "ok"}))
     ok, detail = check_gembridge_health("http://127.0.0.1:8787/health", transport=ok_t)
     assert ok is True
@@ -200,3 +165,82 @@ def test_build_inline_prompt_variants():
     assert "Workspace:" not in bare
     assert bare.startswith("Just text\n\n")
     assert "gmd__report_task_done" in bare
+
+
+def test_report_task_progress_slides_ttl_and_updates_record(tmp_path, monkeypatch) -> None:
+    from gemdelegate import task_queue as tq
+
+    monkeypatch.setenv("GEMDELEGATE_STATE_DIR", str(tmp_path))
+    rec = tq.enqueue_task("Do work", repo_path=None, workspace_roots={}, ttl_s=900, now=1000.0)
+    prog = tq.report_task_progress(
+        rec.task_id,
+        progress_percent=40,
+        status_summary="Running tests",
+        estimated_remaining_seconds=300,
+        now=1600.0,
+    )
+    assert prog.progress_percent == 40
+    updated = tq.get_task(rec.task_id)
+    assert updated is not None
+    assert updated.progress_count == 1
+    assert updated.last_activity_at == 1600.0
+    assert updated.expires_at == 2500.0
+
+
+def test_touch_fail_and_cancel_failed_behavior(tmp_path, monkeypatch) -> None:
+    from gemdelegate import task_queue as tq
+
+    monkeypatch.setenv("GEMDELEGATE_STATE_DIR", str(tmp_path))
+    rec = tq.enqueue_task("Do work", repo_path=None, workspace_roots={}, ttl_s=900, now=1000.0)
+    assert tq.touch_task_activity(rec.task_id, now=1500.0) is True
+    failed = tq.fail_task(rec.task_id, reason="inactivity timeout", now=2500.0)
+    assert failed.status == "failed"
+    assert tq.touch_task_activity(rec.task_id, now=2501.0) is False
+    with pytest.raises(ValueError, match="failed"):
+        tq.cancel_task(rec.task_id, now=2502.0)
+    with pytest.raises(ValueError, match="inactivity timeout"):
+        tq.report_task_progress(rec.task_id, progress_percent=50, status_summary="late", now=2502.0)
+    with pytest.raises(ValueError, match="inactivity timeout"):
+        tq.report_task_done(rec.task_id, outcome="completed", summary="late", now=2502.0)
+
+
+def test_load_worker_skill_and_build_inline_prompt(tmp_path) -> None:
+    from gemdelegate import task_queue as tq
+    from gemdelegate.errors import GemdelegateError
+
+    skill = tq.load_worker_skill()
+    assert "No human approvals are needed." in skill
+    assert "gmd__report_task_progress" in skill
+    assert "GemBridge" in skill
+    initial = tq.build_inline_prompt(
+        "Fix bug", "abc12345", workspace_hint="repo", worker_skill=skill, include_skill=True
+    )
+    assert "No human approvals are needed." in initial
+    assert "gmd__report_task_progress" in initial
+    cont = tq.build_inline_prompt(
+        "Follow up", "abc12345", worker_skill=skill, include_mention=False, include_skill=False
+    )
+    assert skill not in cont
+    assert "gmd__report_task_progress" in cont
+    with pytest.raises(GemdelegateError) as exc_info:
+        tq.load_worker_skill(str(tmp_path / "missing.md"))
+    assert exc_info.value.code == "CONFIG_ERROR"
+
+
+def test_touch_task_activity_rejects_expired_task(monkeypatch, tmp_path) -> None:
+    from gemdelegate.task_queue import enqueue_task, get_task, touch_task_activity
+
+    monkeypatch.setenv("GEMDELEGATE_STATE_DIR", str(tmp_path / "state"))
+    rec = enqueue_task(
+        prompt="hi",
+        repo_path=None,
+        workspace_roots={},
+        ttl_s=10,
+        now=1000.0,
+    )
+    assert touch_task_activity(rec.task_id, now=1005.0) is True
+    # After expires_at (1015.0), touch_task_activity must return False and not resurrect
+    assert touch_task_activity(rec.task_id, now=1020.0) is False
+    after = get_task(rec.task_id)
+    assert after is not None
+    assert after.expires_at == 1015.0

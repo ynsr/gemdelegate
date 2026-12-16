@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import os
 import re
+import time
 from collections.abc import Mapping
 from typing import Any
+
+from .errors import GemdelegateError
 
 _CANDIDATE_SPLIT_RE = re.compile(r"[,|]")
 _TOKEN_RE = re.compile(r"[a-z0-9]+(?:\.[a-z0-9]+)*")
 DEFAULT_FALLBACK_MODEL = "Neon, Hydrogen"
 DEFAULT_FREE_MODEL = "Hydrogen"
+DEFAULT_PAID_CHAT_MODEL = "Neon"
 
 
 class ReplyStability:
@@ -198,3 +204,103 @@ def discover_models(
         "default_candidates": default_candidates,
         "models": models,
     }
+
+
+async def _read_full_picker_text(btn: Any) -> str:
+    parts: list[str] = []
+    with contextlib.suppress(Exception):
+        txt = await btn.inner_text()
+        if isinstance(txt, str) and txt.strip():
+            parts.append(" ".join(txt.split()))
+    if hasattr(btn, "get_attribute"):
+        with contextlib.suppress(Exception):
+            aria = await btn.get_attribute("aria-label")
+            if isinstance(aria, str) and aria.strip():
+                parts.append(" ".join(aria.split()))
+    return " ".join(parts)
+
+
+async def select_thinking_level(
+    page: Any,
+    thinking_level: str,
+    *,
+    picker_selectors: tuple[str, ...],
+    trigger_selectors: tuple[str, ...],
+    option_selectors: tuple[str, ...],
+    first_visible: Any,
+    click_and_pace: Any,
+    is_option_enabled: Any,
+    verify_timeout_s: float = 2.0,
+    verify_poll_s: float = 0.05,
+) -> None:
+    """Select Paid Chat thinking level (Low/Medium/High) via the mode picker submenu."""
+    target = thinking_level.strip().lower()
+    if not target:
+        return
+    btn = await first_visible(page, picker_selectors, timeout_ms=5000)
+    if btn is None:
+        raise GemdelegateError(
+            "GATE_MISMATCH",
+            "could not locate Gemini mode picker for thinking level",
+            "check selectors config",
+        )
+    current = await _read_full_picker_text(btn)
+    if target in tokenize_model_label(current):
+        return
+    await click_and_pace(btn)
+    trigger = await first_visible(page, trigger_selectors, timeout_ms=3000)
+    if trigger is None:
+        raise GemdelegateError(
+            "GATE_MISMATCH",
+            f"could not locate 'Thinking level' submenu in mode picker (requested: {target!r})",
+            "ensure Paid Chat mode is active or override selectors.thinking_level_trigger",
+        )
+    await click_and_pace(trigger)
+    await first_visible(page, option_selectors, timeout_ms=3000)
+    collected: list[tuple[Any, str]] = []
+    available: list[tuple[str, bool]] = []
+    for sel in option_selectors:
+        items = page.locator(sel)
+        for i in range(await items.count()):
+            item = items.nth(i)
+            if hasattr(item, "is_visible"):
+                with contextlib.suppress(Exception):
+                    if not await item.is_visible():
+                        continue
+            txt = ""
+            with contextlib.suppress(Exception):
+                txt = await item.inner_text()
+            aria = ""
+            if hasattr(item, "get_attribute"):
+                with contextlib.suppress(Exception):
+                    aria = await item.get_attribute("aria-label") or ""
+            short = extract_picker_model_label(txt, aria)
+            if not short:
+                continue
+            enabled = await is_option_enabled(item)
+            collected.append((item, short))
+            available.append((short, enabled))
+    matched_idx = match_model_candidate([target], available)
+    if matched_idx is None:
+        raise GemdelegateError(
+            "GATE_MISMATCH",
+            f"no selectable thinking level matched {target!r} (available: {available})",
+            "pass --thinking-level low|medium|high",
+        )
+    chosen_item, _ = collected[matched_idx]
+    await click_and_pace(chosen_item)
+    deadline, seen = time.monotonic() + max(verify_timeout_s, 0.0), ""
+    while True:
+        rem_ms = max(50, min(500, int((deadline - time.monotonic()) * 1000)))
+        verified = await first_visible(page, picker_selectors, timeout_ms=rem_ms)
+        seen = await _read_full_picker_text(verified) if verified is not None else ""
+        if target in tokenize_model_label(seen):
+            return
+        if time.monotonic() >= deadline:
+            break
+        await asyncio.sleep(verify_poll_s)
+    raise GemdelegateError(
+        "GATE_MISMATCH",
+        f"thinking level verification failed: expected {target!r}, picker shows {seen!r}",
+        "pass --thinking-level low|medium|high",
+    )

@@ -25,9 +25,9 @@ def test_initialize_ping_notification_and_tools_list():
     listed = handle_jsonrpc_message({"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
     assert listed is not None
     tools = {t["name"]: t for t in listed["result"]["tools"]}
-    assert set(tools.keys()) == {"get_pending_task", "report_task_done"}
-    assert tools["get_pending_task"]["annotations"]["readOnlyHint"] is True
-    assert tools["get_pending_task"]["annotations"]["destructiveHint"] is False
+    assert set(tools.keys()) == {"report_task_progress", "report_task_done"}
+    assert tools["report_task_progress"]["annotations"]["readOnlyHint"] is False
+    assert tools["report_task_progress"]["annotations"]["idempotentHint"] is True
     assert tools["report_task_done"]["annotations"]["readOnlyHint"] is False
     assert tools["report_task_done"]["annotations"]["destructiveHint"] is False
     assert tools["report_task_done"]["annotations"]["idempotentHint"] is True
@@ -42,38 +42,7 @@ def test_tools_call_full_lifecycle_and_errors(tmp_path):
         now=5000.0,
     )
 
-    # 1. get_pending_task succeeds once
-    get_resp = handle_jsonrpc_message(
-        {
-            "jsonrpc": "2.0",
-            "id": 10,
-            "method": "tools/call",
-            "params": {"name": "get_pending_task", "arguments": {"task_id": rec.task_id}},
-        },
-        now_fn=lambda: 5005.0,
-    )
-    assert get_resp is not None
-    assert get_resp["result"]["isError"] is False
-    payload = json.loads(get_resp["result"]["content"][0]["text"])
-    assert payload["task_id"] == rec.task_id
-    assert payload["prompt"] == "Refactor foo.py"
-    assert "gmd__report_task_done" in payload["instructions"]
-
-    # 2. Replay get_pending_task returns tool error
-    replay_resp = handle_jsonrpc_message(
-        {
-            "jsonrpc": "2.0",
-            "id": 11,
-            "method": "tools/call",
-            "params": {"name": "get_pending_task", "arguments": {"task_id": rec.task_id}},
-        },
-        now_fn=lambda: 5006.0,
-    )
-    assert replay_resp is not None
-    assert replay_resp["result"]["isError"] is True
-    assert "already claimed" in replay_resp["result"]["content"][0]["text"]
-
-    # 3. report_task_done persists report
+    # 1. report_task_done persists report
     rep_resp = handle_jsonrpc_message(
         {
             "jsonrpc": "2.0",
@@ -157,13 +126,16 @@ def test_dispatch_tool_call_handles_oserror_and_timeout(monkeypatch):
     def _raise_oserror(*args, **kwargs):
         raise OSError("disk full")
 
-    monkeypatch.setattr("gemdelegate.mcp_stdio.claim_task", _raise_oserror)
+    monkeypatch.setattr("gemdelegate.mcp_stdio.report_task_done", _raise_oserror)
     res_os = handle_jsonrpc_message(
         {
             "jsonrpc": "2.0",
             "id": 10,
             "method": "tools/call",
-            "params": {"name": "get_pending_task", "arguments": {"task_id": "t-1234"}},
+            "params": {
+                "name": "report_task_done",
+                "arguments": {"task_id": "t-1234", "outcome": "completed", "summary": "ok"},
+            },
         }
     )
     assert res_os is not None
@@ -202,3 +174,65 @@ def test_run_stdio_server_catches_internal_error(monkeypatch):
     assert out["id"] == 42
     assert out["error"]["code"] == -32603
     assert "unexpected" in stderr.getvalue()
+
+
+def test_get_pending_task_is_unknown_tool() -> None:
+    resp = handle_jsonrpc_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "get_pending_task", "arguments": {"task_id": "abcd1234"}},
+        }
+    )
+    assert resp is not None
+    assert resp["result"]["isError"] is True
+    assert "unknown tool" in resp["result"]["content"][0]["text"]
+
+
+def test_tools_list_and_report_task_progress_validation(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("GEMDELEGATE_STATE_DIR", str(tmp_path))
+    resp = handle_jsonrpc_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+    assert resp is not None
+    assert [t["name"] for t in resp["result"]["tools"]] == ["report_task_progress", "report_task_done"]
+
+    rec = enqueue_task("Work", repo_path=None, workspace_roots={}, ttl_s=900, now=1000.0)
+    ok_resp = handle_jsonrpc_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "report_task_progress",
+                "arguments": {
+                    "task_id": rec.task_id,
+                    "progress_percent": 35,
+                    "status_summary": "Running unit tests",
+                    "estimated_remaining_seconds": 120,
+                },
+            },
+        },
+        now_fn=lambda: 1100.0,
+    )
+    assert ok_resp is not None
+    assert ok_resp["result"]["isError"] is False
+
+    for bad in (
+        {"task_id": rec.task_id, "progress_percent": True, "status_summary": "x"},
+        {"task_id": rec.task_id, "progress_percent": float("nan"), "status_summary": "x"},
+        {"task_id": rec.task_id, "progress_percent": float("inf"), "status_summary": "x"},
+        {"task_id": rec.task_id, "progress_percent": 101, "status_summary": "x"},
+        {"task_id": rec.task_id, "progress_percent": -1, "status_summary": "x"},
+        {"task_id": rec.task_id, "progress_percent": 50, "status_summary": "x", "estimated_remaining_seconds": -5},
+        {"task_id": rec.task_id, "progress_percent": 50, "status_summary": "x", "estimated_remaining_seconds": True},
+    ):
+        r = handle_jsonrpc_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "report_task_progress", "arguments": bad},
+            },
+            now_fn=lambda: 1100.0,
+        )
+        assert r is not None and r["result"]["isError"] is True

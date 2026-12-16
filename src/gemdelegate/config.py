@@ -22,7 +22,8 @@ TimezoneMode = Literal["strict", "auto"]
 PasswordStore = Literal["basic", "auto"]
 ApprovalMode = Literal["always_allow", "allow_once", "manual"]
 TypingMode = Literal["insert", "typed"]
-TaskDelivery = Literal["inline", "pull"]
+UiMode = Literal["task", "chat"]
+ThinkingLevel = Literal["low", "medium", "high"]
 
 _PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 
@@ -102,14 +103,47 @@ class PacingConfig(pydantic.BaseModel):
 
 class LimitsConfig(pydantic.BaseModel):
     model_config = {"extra": "forbid"}
-    timeout_s: int = 300
+    timeout_s: int = 900
+    page_load_timeout_s: int = 120
+    max_task_duration_s: int = 0
     lock_wait_s: int = 180
     poll_interval_ms: int = 150
     settle_ms: int = 2500
     login_timeout_s: int = 600
     pace_after_click_s: float = 2.0
+    submit_delay_min_s: float = 1.0
+    submit_delay_max_s: float = 2.0
     typing_mode: TypingMode = "insert"
     type_delay_ms: int = 45
+    default_mode: UiMode = "task"
+    default_thinking_level: ThinkingLevel = "medium"
+
+    @pydantic.field_validator("page_load_timeout_s")
+    @classmethod
+    def _positive_page_load_timeout(cls, v: int) -> int:
+        if v <= 0:
+            raise ValueError("page_load_timeout_s must be > 0")
+        return v
+
+    @pydantic.field_validator("max_task_duration_s")
+    @classmethod
+    def _non_negative_max_task_duration(cls, v: int) -> int:
+        if v < 0:
+            raise ValueError("max_task_duration_s must be >= 0")
+        return v
+
+    @pydantic.field_validator("submit_delay_min_s", "submit_delay_max_s")
+    @classmethod
+    def _non_negative_submit_delay(cls, v: float) -> float:
+        if v < 0:
+            raise ValueError("submit_delay must be >= 0")
+        return v
+
+    @pydantic.model_validator(mode="after")
+    def _valid_submit_delay_range(self) -> LimitsConfig:
+        if self.submit_delay_min_s > self.submit_delay_max_s:
+            raise ValueError("submit_delay_min_s must be <= submit_delay_max_s")
+        return self
 
     @pydantic.field_validator("pace_after_click_s")
     @classmethod
@@ -129,11 +163,10 @@ class LimitsConfig(pydantic.BaseModel):
 class McpConfig(pydantic.BaseModel):
     model_config = {"extra": "forbid"}
     enabled: bool = True
-    task_delivery: TaskDelivery = "inline"
     app_mention: str = "@Gembridge"
     gembridge_health_url: str = "http://127.0.0.1:8787/health"
-    task_ttl_s: int = 1800
-    max_prompt_bytes: int = 44_000
+    task_ttl_s: int = 900
+    worker_skill_path: str = ""
     workspace_roots: dict[str, str] = pydantic.Field(
         default_factory=lambda: {"": "~/projects", "@dev": "~/dev"}
     )
@@ -148,13 +181,6 @@ class McpConfig(pydantic.BaseModel):
     def _positive_ttl(cls, v: int) -> int:
         if v <= 0:
             raise ValueError("task_ttl_s must be > 0")
-        return v
-
-    @pydantic.field_validator("max_prompt_bytes")
-    @classmethod
-    def _valid_prompt_bytes(cls, v: int) -> int:
-        if v < 1024 or v > 46_000:
-            raise ValueError("max_prompt_bytes must be between 1024 and 46000")
         return v
 
     @pydantic.field_validator("nudge_wait_s")
@@ -229,12 +255,16 @@ class SelectorsConfig(pydantic.BaseModel):
     tool_activity_indicator: list[str] = []
     approval_card: list[str] = []
     task_mode_button: list[str] = []
+    chat_mode_button: list[str] = []
+    thinking_level_trigger: list[str] = []
+    thinking_level_option: list[str] = []
 
 
 class ProfileConfig(pydantic.BaseModel):
     model_config = {"extra": "forbid"}
     type: ProfileType
     default_model: str | None = None
+    default_thinking_level: ThinkingLevel | None = None
     proxy: str | None = None
     timezone: str | None = None
     expected_country: str | None = None

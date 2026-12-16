@@ -25,6 +25,7 @@ class ChatSession:
     chat_url: str
     mentioned_app: str = ""
     task_mode: bool = False
+    ui_mode: str = "task"
     model: str | None = None
     updated_at: str = ""
 
@@ -117,11 +118,15 @@ def load_session(profile: str, repo_path: str | None) -> ChatSession | None:
 
     mentioned_app = data.get("mentioned_app", "")
     task_mode = data.get("task_mode", False)
+    ui_mode = data.get("ui_mode")
+    if ui_mode is None:
+        ui_mode = "task" if task_mode else "chat"
     model = data.get("model", None)
     updated_at = data.get("updated_at", "")
     if (
         not isinstance(mentioned_app, str)
         or not isinstance(task_mode, bool)
+        or ui_mode not in ("task", "chat")
         or (model is not None and not isinstance(model, str))
         or not isinstance(updated_at, str)
     ):
@@ -135,6 +140,7 @@ def load_session(profile: str, repo_path: str | None) -> ChatSession | None:
         chat_url=chat_url,
         mentioned_app=mentioned_app,
         task_mode=task_mode,
+        ui_mode=ui_mode,
         model=model,
         updated_at=updated_at,
     )
@@ -164,6 +170,7 @@ def save_session(profile: str, repo_path: str | None, session: ChatSession) -> P
         "chat_url": session.chat_url,
         "mentioned_app": session.mentioned_app,
         "task_mode": session.task_mode,
+        "ui_mode": session.ui_mode,
         "model": session.model,
         "updated_at": session.updated_at or _utc_iso(),
     }

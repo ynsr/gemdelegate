@@ -122,6 +122,7 @@ def test_first_visible_uses_wait_for_and_falls_back():
             return _FakeLoc(sel, ok=(sel == "sel-b"))
 
     be = PlaywrightBackend()
+    be.pace_after_click_s = 0.0
     found = asyncio.run(be._first_visible(_FakePage(), ("sel-a", "sel-b"), timeout_ms=400))
     assert found is not None
     assert [c[0] for c in calls] == ["sel-a", "sel-b"]
@@ -153,6 +154,7 @@ def test_first_visible_retries_early_selector_when_it_appears_late():
             return _FakeLoc(sel)
 
     be = PlaywrightBackend()
+    be.pace_after_click_s = 0.0
     found = asyncio.run(
         be._first_visible(_FakePage(), ("sel-a", "sel-b", "sel-c", "sel-d"), timeout_ms=500)
     )
@@ -327,6 +329,7 @@ def test_headed_login_wraps_launch_failure_as_browser_launch_failed(monkeypatch,
     monkeypatch.setattr(cdp_mod.subprocess, "Popen", _boom)
 
     be = PlaywrightBackend()
+    be.pace_after_click_s = 0.0
     with pytest.raises(GemdelegateError) as exc_info:
         asyncio.run(
             be.headed_login(
@@ -482,6 +485,7 @@ def test_acquire_page_single_tab_reuse_and_webrtc_toggle():
             self.contexts = [_FakeCtx(pages)]
 
     be = PlaywrightBackend()
+    be.pace_after_click_s = 0.0
 
     # 1. Existing Gemini tab is preferred over about:blank and other tabs
     other = _FakePage("https://example.com/")
@@ -1048,3 +1052,362 @@ def test_ensure_task_mode_switches_and_fails_closed():
     with pytest.raises(GemdelegateError) as exc_click:
         asyncio.run(ensure_task_mode(object(), ("btn",), first_visible=_fv_broken, required=True))
     assert exc_click.value.code == "GATE_MISMATCH"
+
+
+def test_pre_submit_delay_uses_uniform_fn_and_skips_when_zero() -> None:
+    from gemdelegate.backend import PlaywrightBackend
+
+    slept: list[float] = []
+
+    async def _fake_sleep(secs: float) -> None:
+        slept.append(secs)
+
+    be_default = PlaywrightBackend(sleep_fn=_fake_sleep)
+    asyncio.run(be_default._pre_submit_delay())
+    assert slept == []
+
+    be_delayed = PlaywrightBackend(
+        submit_delay_min_s=1.0,
+        submit_delay_max_s=2.0,
+        uniform_fn=lambda a, b: 1.42,
+        sleep_fn=_fake_sleep,
+    )
+    asyncio.run(be_delayed._pre_submit_delay())
+    assert slept == [1.42]
+
+
+def test_acquire_page_calls_bring_to_front() -> None:
+    from gemdelegate.backend import PlaywrightBackend
+
+    brought: list[bool] = []
+
+    class _FakePage:
+        url = "https://gemini.google.com/app"
+        _gmd_tz_override = "UTC"
+
+        def is_closed(self) -> bool:
+            return False
+
+        async def bring_to_front(self) -> None:
+            brought.append(True)
+
+    class _FakeCtx:
+        pages = [_FakePage()]
+
+    class _FakeBrowser:
+        contexts = [_FakeCtx()]
+
+    be = PlaywrightBackend()
+    be.pace_after_click_s = 0.0
+    page, created = asyncio.run(be._acquire_page(_FakeBrowser(), "UTC", reuse_tab=True))
+    assert created is False
+    assert page is _FakeCtx.pages[0]
+    assert brought == [True]
+
+
+def test_ask_page_load_timeout_skip_goto_and_stop_on_timeout(monkeypatch, tmp_path) -> None:
+    import types
+
+    import gemdelegate.backend as backend_mod
+    from gemdelegate.backend import PlaywrightBackend
+
+    goto_calls: list[tuple[str, int]] = []
+    stop_clicks: list[bool] = []
+
+    class _FakeLoc:
+        def __init__(self, visible: bool = False, is_stop: bool = False) -> None:
+            self._visible = visible
+            self._is_stop = is_stop
+
+        @property
+        def first(self):
+            return self
+
+        async def wait_for(self, **kwargs) -> None:
+            if not self._visible:
+                raise RuntimeError("not visible")
+
+        async def is_visible(self) -> bool:
+            return self._visible
+
+        async def click(self, **kwargs) -> None:
+            if self._is_stop:
+                stop_clicks.append(True)
+
+        async def inner_text(self) -> str:
+            return ""
+
+        async def fill(self, _val: str) -> None:
+            return None
+
+        async def press(self, _key: str) -> None:
+            return None
+
+        async def count(self) -> int:
+            return 0
+
+    class _FakePage:
+        _gmd_tz_override = "UTC"
+
+        def __init__(self, url: str) -> None:
+            self.url = url
+
+        def is_closed(self) -> bool:
+            return False
+
+        async def bring_to_front(self) -> None:
+            return None
+
+        async def goto(self, url: str, *, wait_until: str = "", timeout: int = 0) -> None:
+            goto_calls.append((url, timeout))
+            self.url = url
+
+        def locator(self, sel: str) -> _FakeLoc:
+            if "rich-textarea" in sel or "Send message" in sel:
+                return _FakeLoc(visible=True)
+            if "Stop response" in sel:
+                return _FakeLoc(visible=True, is_stop=True)
+            return _FakeLoc(visible=False)
+
+    fake_page = _FakePage("https://gemini.google.com/app")
+
+    class _FakeCtx:
+        pages = [fake_page]
+
+    class _FakeBrowser:
+        contexts = [_FakeCtx()]
+
+        async def close(self) -> None:
+            return None
+
+    class _FakeChromium:
+        executable_path = "/usr/bin/chrome"
+
+        async def connect_over_cdp(self, _ws: str) -> _FakeBrowser:
+            return _FakeBrowser()
+
+    class _FakePW:
+        chromium = _FakeChromium()
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    monkeypatch.setattr(backend_mod, "ensure_cdp_browser", lambda *a, **kw: types.SimpleNamespace(ws_url="ws://1"))
+    monkeypatch.setattr(backend_mod, "resolve_browser_binary", lambda *a, **kw: "/usr/bin/chrome")
+    async def _noop(*a, **kw):
+        return True
+    monkeypatch.setattr(backend_mod, "ensure_ui_mode", _noop)
+    monkeypatch.setitem(
+        __import__("sys").modules,
+        "playwright.async_api",
+        types.SimpleNamespace(async_playwright=lambda: _FakePW()),
+    )
+
+    be = PlaywrightBackend()
+    be.pace_after_click_s = 0.0
+    monkeypatch.setattr(be, "_check_page_state", _noop)
+    monkeypatch.setattr(be, "_verify_page_identity", _noop)
+    monkeypatch.setattr(be, "_handle_known_or_unknown_dialogs", lambda *a, **kw: asyncio.sleep(0))
+
+    # Already on https://gemini.google.com/app -> skips page.goto, times out and clicks Stop
+    with pytest.raises(GemdelegateError) as exc_info:
+        asyncio.run(
+            be.ask(
+                prompt="hi",
+                profile_dir=tmp_path,
+                proxy_url="socks5://127.0.0.1:1080",
+                timezone="UTC",
+                model=None,
+                chat_url=None,
+                timeout_s=0.05,
+                poll_interval_ms=10,
+                settle_ms=10,
+                headed=True,
+                max_concurrency=1,
+                page_load_timeout_s=120.0,
+                ui_mode="task",
+            )
+        )
+    assert exc_info.value.code == "RESPONSE_TIMEOUT"
+    assert goto_calls == []
+    assert stop_clicks == [True]
+
+    # Different URL -> calls page.goto with timeout=120000
+    fake_page.url = "https://gemini.google.com/app/other"
+    with pytest.raises(GemdelegateError):
+        asyncio.run(
+            be.ask(
+                prompt="hi",
+                profile_dir=tmp_path,
+                proxy_url="socks5://127.0.0.1:1080",
+                timezone="UTC",
+                model=None,
+                chat_url=None,
+                timeout_s=0.02,
+                poll_interval_ms=10,
+                settle_ms=10,
+                headed=True,
+                max_concurrency=1,
+                page_load_timeout_s=120.0,
+            )
+        )
+    assert goto_calls == [("https://gemini.google.com/app", 120000)]
+
+
+def test_backend_sliding_watchdog_and_nudge_cap(monkeypatch, tmp_path):
+    """on_activity_check slides deadline before nudge, but nudged=True caps deadline to nudge_wait_s."""
+    import time
+    import types
+
+    import gemdelegate.backend as backend_mod
+    from gemdelegate.backend import AskResponse, PlaywrightBackend
+
+    monkeypatch.setattr(backend_mod, "ensure_cdp_browser", lambda *a, **kw: types.SimpleNamespace(ws_url="ws://1"))
+    monkeypatch.setattr(backend_mod, "resolve_browser_binary", lambda *a, **kw: "/usr/bin/chrome")
+    monkeypatch.setattr(backend_mod.random, "uniform", lambda a, b: 0.0)
+
+    async def _noop(*a, **kw):
+        return True
+
+    monkeypatch.setattr(backend_mod, "ensure_ui_mode", _noop)
+
+    class _FakeLoc:
+        def __init__(self, count: int = 0) -> None:
+            self._count = count
+
+        @property
+        def first(self):
+            return self
+
+        async def count(self) -> int:
+            return self._count
+
+        async def is_visible(self) -> bool:
+            return self._count > 0
+
+        async def wait_for(self, state: str = "visible", timeout: int = 0) -> None:
+            if self._count == 0:
+                raise RuntimeError("not visible")
+
+        async def click(self, timeout: int = 0) -> None:
+            return None
+
+        async def press(self, _key: str) -> None:
+            return None
+
+        async def fill(self, _text: str) -> None:
+            return None
+
+    class _FakePage:
+        url = "https://gemini.google.com/app"
+        _gmd_tz_override = "UTC"
+
+        def on(self, _evt: str, _fn) -> None:
+            return None
+
+        def remove_listener(self, _evt: str, _fn) -> None:
+            return None
+
+        def locator(self, sel: str):
+            if "contenteditable" in sel or "textarea" in sel or "send" in sel.lower():
+                return _FakeLoc(1)
+            return _FakeLoc(0)
+
+        async def bring_to_front(self) -> None:
+            return None
+
+        async def evaluate(self, _script: str, _arg=None):
+            return "static response"
+
+    class _FakeBrowser:
+        contexts = [types.SimpleNamespace(pages=[_FakePage()])]
+
+        async def close(self) -> None:
+            return None
+
+    class _FakePW:
+        chromium = types.SimpleNamespace(
+            executable_path="/usr/bin/chrome",
+            connect_over_cdp=lambda _ws: asyncio.sleep(0, result=_FakeBrowser()),
+        )
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    monkeypatch.setitem(
+        __import__("sys").modules,
+        "playwright.async_api",
+        types.SimpleNamespace(async_playwright=lambda: _FakePW()),
+    )
+    monkeypatch.setattr(backend_mod, "prepare_composer_prompt", _noop)
+    monkeypatch.setattr(backend_mod, "snapshot_responses", lambda *a, **kw: asyncio.sleep(0, result=(0, "")))
+    monkeypatch.setattr(backend_mod, "read_new_response", lambda *a, **kw: asyncio.sleep(0, result="static response"))
+
+    be = PlaywrightBackend()
+    be.pace_after_click_s = 0.0
+    monkeypatch.setattr(be, "_check_page_state", _noop)
+    monkeypatch.setattr(be, "_verify_page_identity", _noop)
+    monkeypatch.setattr(be, "_handle_known_or_unknown_dialogs", lambda *a, **kw: asyncio.sleep(0))
+
+    # 1. on_activity_check slides deadline when not nudged, allowing on_poll to succeed after timeout_s
+    polls = {"n": 0}
+
+    def _on_activity() -> bool:
+        return polls["n"] < 3
+
+    def _on_poll() -> AskResponse | None:
+        polls["n"] += 1
+        if polls["n"] >= 4:
+            return AskResponse(response="ok", model=None, chat_url="https://gemini.google.com/app")
+        return None
+
+    res = asyncio.run(
+        be.ask(
+            prompt="hi",
+            profile_dir=tmp_path,
+            proxy_url="socks5://127.0.0.1:1080",
+            timezone="UTC",
+            model=None,
+            chat_url=None,
+            timeout_s=0.06,
+            poll_interval_ms=15,
+            settle_ms=10,
+            headed=True,
+            max_concurrency=1,
+            on_poll=_on_poll,
+            on_activity_check=_on_activity,
+        )
+    )
+    assert res.response == "ok"
+    assert polls["n"] == 4
+
+    # 2. Once nudged=True, on_activity_check returning True MUST NOT expand deadline past nudge_wait_s
+    t0 = time.monotonic()
+    res2 = asyncio.run(
+        be.ask(
+            prompt="hi",
+            profile_dir=tmp_path,
+            proxy_url="socks5://127.0.0.1:1080",
+            timezone="UTC",
+            model=None,
+            chat_url=None,
+            timeout_s=0.5,
+            poll_interval_ms=10,
+            settle_ms=10,
+            headed=True,
+            max_concurrency=1,
+            on_poll=lambda: None,
+            on_activity_check=lambda: True,
+            nudge_prompt="please report",
+            nudge_wait_s=0.05,
+        )
+    )
+    elapsed = time.monotonic() - t0
+    assert res2.response == "static response"
+    assert elapsed < 4.5

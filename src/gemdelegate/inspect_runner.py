@@ -120,7 +120,11 @@ async def browse_and_inspect(
                     resp_handler = _on_response
                     page.on("response", _on_response)
 
-                await page.goto(GEMINI_APP_URL, wait_until="domcontentloaded", timeout=30000)
+                await page.goto(
+                    GEMINI_APP_URL,
+                    wait_until="domcontentloaded",
+                    timeout=max(1000, int(cfg.limits.page_load_timeout_s * 1000)),
+                )
                 await be._check_page_state(page, http_statuses)
                 await be._verify_page_identity(page, profile_dir, cfg.forbidden_emails_sha256)
                 await be._first_visible(page, be.selectors.composer, timeout_ms=10000)
