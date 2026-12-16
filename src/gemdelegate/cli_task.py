@@ -28,7 +28,11 @@ def _task_row(rec: TaskRecord) -> dict[str, Any]:
         "status": rec.status,
         "progress": f"{prog.progress_percent:g}%" if prog is not None else "",
         "status_summary": prog.status_summary if prog is not None else "",
-        "eta_s": "" if (prog is None or prog.estimated_remaining_seconds is None) else str(prog.estimated_remaining_seconds),
+        "eta_s": (
+            ""
+            if (prog is None or prog.estimated_remaining_seconds is None)
+            else str(prog.estimated_remaining_seconds)
+        ),
         "repo_path": rec.repo_path or "",
         "outcome": rec.report.outcome if rec.report is not None else "",
         "reason": rec.fail_reason or rec.cancel_reason,

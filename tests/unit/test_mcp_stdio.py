@@ -227,7 +227,12 @@ def test_tools_list_and_report_task_progress_validation(tmp_path, monkeypatch) -
         {"task_id": rec.task_id, "progress_percent": 50, "status_summary": "x", "estimated_remaining_seconds": True},
     ):
         r = handle_jsonrpc_message(
-            {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "report_task_progress", "arguments": bad}},
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "report_task_progress", "arguments": bad},
+            },
             now_fn=lambda: 1100.0,
         )
         assert r is not None and r["result"]["isError"] is True

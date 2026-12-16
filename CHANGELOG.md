@@ -10,3 +10,4 @@
 - Add `gmd task status` and `gmd task cancel` commands to inspect and cancel queued tasks.
 - Expand `gmd doctor` to check MCP config registration, tunnel/funnel reachability, and English Gemini UI language.
 - Add streaming task IDs, signal cleanup, 30-minute TTL alignment, --chat-url --continue, --strict-outcome, and offline model discovery [5]
+- Harden Gemini Web UI startup (2m load, tab/composer reuse, 1-2s delay), drop pull mode, add Chat mode, 15m progress watchdog, and worker skill [7]
