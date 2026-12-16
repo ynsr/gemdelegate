@@ -23,7 +23,11 @@ MAX_REPORT_SUMMARY_BYTES = 64 * 1024
 MAX_PROGRESS_SUMMARY_BYTES = 4 * 1024
 REMOTE_WORKSPACE_RULE = (
     "If a requested CLI tool, repository file, or skill is not available in your local environment, "
-    "use the connected GemBridge MCP server tools to inspect, edit, and run commands on the remote machine workspace."
+    "use the connected GemBridge MCP server tools to inspect, edit, and run commands on the remote machine workspace.\n"
+    "Use GemBridge MCP tools in batch mode and issue independent searches, whole-file reads, and edits in parallel "
+    "per turn—chaining shell commands with `&&`/`;` to combine execution, validation, and status/diff checks, fixing "
+    "all reported errors before re-running, never repeating unchanged reads or passing checks without new edits, and "
+    "never skipping required verification—to minimize round-trips and latency."
 )
 _TASK_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
 

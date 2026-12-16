@@ -149,6 +149,7 @@ def test_build_inline_prompt_variants():
     )
     assert full.startswith("@Gembridge\nWorkspace: personal/gemdelegate\n\nFix the failing test\n\n")
     assert REMOTE_WORKSPACE_RULE in full
+    assert "batch mode" in full
     assert 'task_id="abc12345"' in full
     assert "gmd__report_task_progress" in full
     assert "gmd__report_task_done" in full
