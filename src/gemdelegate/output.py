@@ -84,6 +84,29 @@ def emit_stream_delta(delta: str, *, seq: int, fmt: str, stdout: TextIO | None =
     out.flush()
 
 
+def emit_stream_progress(
+    *,
+    task_id: str,
+    progress_percent: float,
+    status_summary: str,
+    estimated_remaining_seconds: int | None,
+    fmt: str,
+    stdout: TextIO | None = None,
+) -> None:
+    if fmt != "jsonl":
+        return
+    out = stdout or sys.stdout
+    payload: dict[str, Any] = {
+        "type": "progress",
+        "task_id": task_id,
+        "progress_percent": progress_percent,
+        "status_summary": status_summary,
+        "estimated_remaining_seconds": estimated_remaining_seconds,
+    }
+    out.write(json.dumps(payload) + "\n")
+    out.flush()
+
+
 def emit_stream_done(
     result: AskResult,
     *,

@@ -178,3 +178,23 @@ def test_emit_stream_task_emits_jsonl_event() -> None:
     assert ev["task_id"] == "retry999"
     assert ev["attempt"] == 1
     assert ev["started_at"].endswith("Z")
+
+
+def test_emit_stream_progress_jsonl() -> None:
+    from gemdelegate.output import emit_stream_progress
+
+    buf = io.StringIO()
+    emit_stream_progress(
+        task_id="t123",
+        progress_percent=60,
+        status_summary="Running pytest",
+        estimated_remaining_seconds=120,
+        fmt="jsonl",
+        stdout=buf,
+    )
+    payload = json.loads(buf.getvalue().strip())
+    assert payload["type"] == "progress"
+    assert payload["task_id"] == "t123"
+    assert payload["progress_percent"] == 60
+    assert payload["status_summary"] == "Running pytest"
+    assert payload["estimated_remaining_seconds"] == 120

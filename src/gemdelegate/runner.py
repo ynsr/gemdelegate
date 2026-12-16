@@ -21,7 +21,7 @@ import httpx
 from .acceptance import build_acceptance_retry_prompt, run_acceptance_commands
 from .approvals import ApprovalTracker
 from .backend import AskResponse, GeminiBackend, PlaywrightBackend
-from .config import ApprovalMode, Config, ProfileConfig, TypingMode
+from .config import ApprovalMode, Config, ProfileConfig, TypingMode, UiMode
 from .errors import GemdelegateError, SignalTerminated
 from .locking import active_slot_count
 from .model_match import DEFAULT_FALLBACK_MODEL, DEFAULT_FREE_MODEL, excerpt_text
@@ -38,7 +38,11 @@ from .task_queue import (
     cancel_task,
     check_gembridge_health,
     enqueue_task,
+    fail_task,
+    get_task,
+    load_worker_skill,
     read_task_report,
+    touch_task_activity,
 )
 from .timezone import resolve_expected_country, resolve_expected_timezone, verify_timezone
 
@@ -130,12 +134,15 @@ class _TurnContext:
     use_headed: bool
     tracker: ApprovalTracker
     use_mcp: bool
+    ui_mode: UiMode
+    worker_skill: str
     no_nudge: bool
     repo_path: str | None
     dump_dom: Path | None
     on_start: Callable[[str | None, str, str, str | None, str | None], None] | None
     on_task: Callable[[str, int], None] | None
     on_delta: Callable[[str], None] | None
+    on_progress: Callable[[str, float, str, int | None], None] | None
     t0: float
 
 
@@ -166,6 +173,8 @@ def _run_turn(
     reported: TaskReport | None = None
     prompt_to_send = dom_prompt
     on_poll_cb: Callable[[], AskResponse | None] | None = None
+    on_activity_check_cb: Callable[[], bool] | None = None
+    on_dom_activity_cb: Callable[[], None] | None = None
     nudge_prompt: str | None = None
     nudge_wait_s = 0.0
 
@@ -188,6 +197,8 @@ def _run_turn(
             workspace_hint=task.workspace_hint,
             app_mention=ctx.cfg.mcp.app_mention,
             include_mention=include_mention,
+            worker_skill=ctx.worker_skill,
+            include_skill=not is_continuation,
         )
         if ctx.cfg.mcp.nudge_enabled and not ctx.no_nudge:
             mention = ctx.cfg.mcp.app_mention.strip() or "@Gembridge"
@@ -196,6 +207,9 @@ def _run_turn(
                 "now with your outcome and summary."
             )
             nudge_wait_s = ctx.cfg.mcp.nudge_wait_s
+
+        last_seen_progress_count = 0
+        last_dom_touch = 0.0
 
         def _poll_task() -> AskResponse | None:
             nonlocal reported
@@ -206,7 +220,35 @@ def _run_turn(
                 return AskResponse(response=rep.summary, model=ctx.model, chat_url=turn_chat_url or "")
             return None
 
+        def _check_progress_activity() -> bool:
+            nonlocal last_seen_progress_count
+            assert task is not None
+            rec = get_task(task.task_id)
+            if rec is None or rec.progress_count <= last_seen_progress_count:
+                return False
+            last_seen_progress_count = rec.progress_count
+            if rec.progress is not None and ctx.on_progress is not None:
+                ctx.on_progress(
+                    task.task_id,
+                    rec.progress.progress_percent,
+                    rec.progress.status_summary,
+                    rec.progress.estimated_remaining_seconds,
+                )
+            return True
+
+        def _on_dom_activity() -> None:
+            nonlocal last_dom_touch
+            assert task is not None
+            now_mono = time.monotonic()
+            if now_mono - last_dom_touch < 30.0:
+                return
+            last_dom_touch = now_mono
+            with contextlib.suppress(ValueError, OSError):
+                touch_task_activity(task.task_id)
+
         on_poll_cb = _poll_task
+        on_activity_check_cb = _check_progress_activity
+        on_dom_activity_cb = _on_dom_activity
 
     if attempt == 0 and ctx.on_start is not None:
         ctx.on_start(
@@ -254,6 +296,11 @@ def _run_turn(
                 nudge_prompt=nudge_prompt,
                 nudge_wait_s=nudge_wait_s,
                 is_continuation=is_continuation,
+                page_load_timeout_s=float(ctx.cfg.limits.page_load_timeout_s),
+                ui_mode=ctx.ui_mode,
+                on_activity_check=on_activity_check_cb,
+                on_dom_activity=on_dom_activity_cb,
+                max_task_duration_s=float(ctx.cfg.limits.max_task_duration_s),
                 **({"dump_dom_dir": ctx.dump_dom} if ctx.dump_dom is not None else {}),
             )
         )
@@ -263,6 +310,9 @@ def _run_turn(
                 cancel_task(task.task_id, reason="signal")
         raise
     except GemdelegateError as exc:
+        if exc.code == "RESPONSE_TIMEOUT" and task is not None:
+            with contextlib.suppress(ValueError, OSError):
+                fail_task(task.task_id, reason="inactivity timeout")
         if exc.code in HALT_ERROR_CODES:
             halt_profile(
                 ctx.acquired.profile_dir,
@@ -289,6 +339,7 @@ def _run_turn(
                 chat_url=effective_url,
                 mentioned_app=(ctx.cfg.mcp.app_mention.strip() or "@Gembridge") if ctx.use_mcp else "",
                 task_mode=ctx.use_mcp,
+                ui_mode=ctx.ui_mode,
                 model=ans.model or ctx.model,
                 updated_at=_utc_iso(),
             ),
@@ -343,6 +394,7 @@ def execute_ask(
     task_ttl_s: int | None = None,
     headed: bool | None = None,
     allow_dom_fallback: bool = False,
+    ui_mode: UiMode | None = None,
     approval_mode: ApprovalMode | None = None,
     no_nudge: bool = False,
     acceptance: list[str] | None = None,
@@ -357,6 +409,7 @@ def execute_ask(
     on_start: Callable[[str | None, str, str, str | None, str | None], None] | None = None,
     on_task: Callable[[str, int], None] | None = None,
     on_delta: Callable[[str], None] | None = None,
+    on_progress: Callable[[str, float, str, int | None], None] | None = None,
 ) -> AskResult:
     t0 = time.monotonic()
     if timeout_s is not None and (not math.isfinite(timeout_s) or timeout_s <= 0):
@@ -425,6 +478,7 @@ def execute_ask(
             effective_chat_url = chat_url
             is_continuation = False
             include_mention = True
+            saved: ChatSession | None = None
 
             if continue_session and chat_url:
                 effective_chat_url = chat_url
@@ -444,6 +498,11 @@ def execute_ask(
                 if saved.mentioned_app and saved.mentioned_app.strip().lower() == expected_mention.lower():
                     include_mention = False
 
+            effective_ui_mode: UiMode = ui_mode if ui_mode is not None else cfg.limits.default_mode
+            if is_continuation and ui_mode is None and saved is not None and saved.ui_mode in ("task", "chat"):
+                effective_ui_mode = "chat" if saved.ui_mode == "chat" else "task"
+
+            worker_skill = load_worker_skill(cfg.mcp.worker_skill_path) if use_mcp else ""
             effective_timeout = timeout_s if timeout_s is not None else float(cfg.limits.timeout_s)
             effective_ttl = resolve_task_ttl_s(cfg.mcp.task_ttl_s, effective_timeout, task_ttl_s)
 
@@ -453,6 +512,8 @@ def execute_ask(
                 pace_after_click_s=cfg.limits.pace_after_click_s,
                 typing_mode=effective_typing_mode,
                 type_delay_ms=cfg.limits.type_delay_ms,
+                submit_delay_min_s=cfg.limits.submit_delay_min_s,
+                submit_delay_max_s=cfg.limits.submit_delay_max_s,
             )
             tracker = ApprovalTracker(cfg.approvals, cli_override=approval_mode)
             turn_ctx = _TurnContext(
@@ -467,12 +528,15 @@ def execute_ask(
                 use_headed=use_headed,
                 tracker=tracker,
                 use_mcp=use_mcp,
+                ui_mode=effective_ui_mode,
+                worker_skill=worker_skill,
                 no_nudge=no_nudge,
                 repo_path=prepared.repo_path,
                 dump_dom=dump_dom,
                 on_start=on_start,
                 on_task=on_task,
                 on_delta=on_delta,
+                on_progress=on_progress,
                 t0=t0,
             )
             result = _run_turn(

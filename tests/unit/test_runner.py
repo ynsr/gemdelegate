@@ -633,3 +633,96 @@ def test_execute_ask_rejects_non_positive_task_ttl(tmp_path, monkeypatch) -> Non
     with pytest.raises(GemdelegateError) as exc:
         execute_ask(cfg, prompt_arg="hi", task_ttl_s=0)
     assert exc.value.code == "INVALID_INPUT"
+
+
+def test_execute_ask_worker_skill_ui_mode_and_timeout_marks_failed(monkeypatch, tmp_path) -> None:
+    import re
+
+    from gemdelegate.session import load_session
+    from gemdelegate.task_queue import get_task, report_task_done
+
+    monkeypatch.setenv("GEMDELEGATE_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setenv("GEMDELEGATE_STATE_DIR", str(tmp_path / "state"))
+    port, t, stop = _start_socks5_ok()
+    try:
+        pdir = tmp_path / "data" / "profiles" / "mcp4"
+        cfg = Config(
+            default_profile="mcp4",
+            profiles={"mcp4": ProfileConfig(type="paid", user_data_dir=str(pdir))},
+        )
+        cfg.proxy.url = f"socks5://127.0.0.1:{port}"
+        cfg.pacing.min_delay_s = 0.0
+        tz_t = httpx.MockTransport(
+            lambda _req: httpx.Response(200, json={"ip": "1.2.3.4", "timezone": "America/New_York"})
+        )
+        hub_ok = httpx.MockTransport(lambda _req: httpx.Response(200, json={"status": "ok"}))
+
+        def _auto_report(sent: str) -> None:
+            m = re.search(r'task_id="([^"]+)"', sent)
+            assert m is not None
+            report_task_done(m.group(1), outcome="completed", summary="ok")
+
+        # 1. Initial turn embeds worker skill + No human approvals, forwards ui_mode="chat"
+        fb = FakeBackend(chunks=["DOM"], on_ask=_auto_report)
+        res = execute_ask(
+            cfg,
+            prompt_arg="Initial task",
+            cwd=tmp_path,
+            ui_mode="chat",
+            backend=fb,
+            geoip_transport=tz_t,
+            hub_transport=hub_ok,
+        )
+        assert res.status == "ok"
+        assert fb.calls[0]["ui_mode"] == "chat"
+        assert "No human approvals are needed." in fb.calls[0]["prompt"]
+        assert "GemBridge" in fb.calls[0]["prompt"]
+
+        saved = load_session("mcp4", str(tmp_path))
+        assert saved is not None
+        assert saved.ui_mode == "chat"
+
+        # 2. --continue without ui_mode reuses saved.ui_mode="chat" and omits full skill
+        fb2 = FakeBackend(chunks=["DOM"], on_ask=_auto_report)
+        execute_ask(
+            cfg,
+            prompt_arg="Follow up",
+            cwd=tmp_path,
+            continue_session=True,
+            backend=fb2,
+            geoip_transport=tz_t,
+            hub_transport=hub_ok,
+        )
+        assert fb2.calls[0]["ui_mode"] == "chat"
+        assert "Gemini Web Autonomous Delegation Rules" not in fb2.calls[0]["prompt"]
+
+        # 3. RESPONSE_TIMEOUT marks task failed
+        captured_tid: list[str] = []
+
+        def _capture_tid(sent: str) -> None:
+            m = re.search(r'task_id="([^"]+)"', sent)
+            assert m is not None
+            captured_tid.append(m.group(1))
+
+        fb_to = FakeBackend(
+            chunks=[],
+            on_ask=_capture_tid,
+            fail_after_chunks=GemdelegateError("RESPONSE_TIMEOUT", "timed out", "increase --timeout"),
+        )
+        with pytest.raises(GemdelegateError) as exc_to:
+            execute_ask(
+                cfg,
+                prompt_arg="Slow task",
+                cwd=tmp_path,
+                backend=fb_to,
+                geoip_transport=tz_t,
+                hub_transport=hub_ok,
+            )
+        assert exc_to.value.code == "RESPONSE_TIMEOUT"
+        rec = get_task(captured_tid[0])
+        assert rec is not None
+        assert rec.status == "failed"
+        assert rec.fail_reason == "inactivity timeout"
+    finally:
+        stop.set()
+        t.join(timeout=1.0)
