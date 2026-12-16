@@ -1418,9 +1418,57 @@ def test_is_transient_ui_error_classifier() -> None:
 
     assert is_transient_ui_error("Gemini can't respond right now. Try again later.") is True
     assert is_transient_ui_error("  Something went wrong. Please try again. ") is True
+    assert is_transient_ui_error("An error occurred. Please try again later.") is True
+    assert is_transient_ui_error("Couldn't generate a response. Please try again.") is True
     assert is_transient_ui_error("") is False
+    # Short legitimate replies mentioning generic phrases must NOT trigger transient error detection
+    assert is_transient_ui_error("The test failed because an error occurred in parse_config().") is False
+    assert is_transient_ui_error("Something went wrong in the migration script on line 42.") is False
     # Long legitimate response quoting the phrase must NOT trigger transient error detection
     assert is_transient_ui_error("Detailed review: " + ("x" * 260) + " Gemini can't respond right now.") is False
+
+
+def test_snapshot_and_read_response_activity_fingerprint() -> None:
+    from gemdelegate.dom_extract import read_response_activity_fingerprint, snapshot_activity_containers
+
+    class _Item:
+        def __init__(self, text: str) -> None:
+            self._text = text
+
+        async def inner_text(self) -> str:
+            return self._text
+
+    class _Loc:
+        def __init__(self, items: list[_Item]) -> None:
+            self._items = items
+
+        async def count(self) -> int:
+            return len(self._items)
+
+        def nth(self, idx: int) -> _Item:
+            return self._items[idx]
+
+    class _Page:
+        def __init__(self) -> None:
+            self.items: list[_Item] = [_Item("turn 1 thinking")]
+
+        def locator(self, sel: str) -> _Loc:
+            if sel == "model-response":
+                return _Loc(self.items)
+            return _Loc([])
+
+    page = _Page()
+    before = asyncio.run(snapshot_activity_containers(page))
+    assert before == 1
+    # No new container yet -> empty fingerprint even though prior turn exists
+    assert asyncio.run(read_response_activity_fingerprint(page, before)) == ""
+    # New turn appends container -> distinct non-empty fingerprint that updates as tool text grows
+    page.items.append(_Item("Calling files_read_batch"))
+    fp1 = asyncio.run(read_response_activity_fingerprint(page, before))
+    assert fp1 != ""
+    page.items[-1] = _Item("Calling files_read_batch\nRunning pytest")
+    fp2 = asyncio.run(read_response_activity_fingerprint(page, before))
+    assert fp2 != "" and fp2 != fp1
 
 
 def test_backend_reload_recovery_and_dom_activity_liveness(monkeypatch, tmp_path) -> None:
@@ -1570,11 +1618,12 @@ def test_backend_reload_recovery_and_dom_activity_liveness(monkeypatch, tmp_path
     assert notified == ["https://gemini.google.com/app/chat99"]
     assert "https://gemini.google.com/app/chat99" in goto_urls
 
-    # 2. Persistent transient UI error reloads once, then raises TRANSIENT_UI_ERROR
+    # 2. Persistent transient UI error reloads once, suppresses on_delta, then raises TRANSIENT_UI_ERROR
     goto_urls.clear()
     state["reloaded"] = False
     state["mode"] = "transient_error"
     page.url = "https://gemini.google.com/app"
+    streamed_on_err: list[str] = []
     orig_rs = backend_mod.ReplyStability
     monkeypatch.setattr(
         backend_mod,
@@ -1595,9 +1644,38 @@ def test_backend_reload_recovery_and_dom_activity_liveness(monkeypatch, tmp_path
                 settle_ms=10,
                 headed=True,
                 max_concurrency=1,
+                on_delta=streamed_on_err.append,
             )
         )
     assert exc_err.value.code == "TRANSIENT_UI_ERROR"
+    assert "https://gemini.google.com/app/chat99" in goto_urls
+    assert streamed_on_err == []
+
+    # 2b. Timeout reload recovery with on_poll + nudge_prompt does NOT bypass nudge/report_task_done
+    goto_urls.clear()
+    state["reloaded"] = False
+    state["mode"] = "timeout_recover"
+    page.url = "https://gemini.google.com/app"
+    with pytest.raises(GemdelegateError) as exc_nudge:
+        asyncio.run(
+            be.ask(
+                prompt="hi",
+                profile_dir=tmp_path,
+                proxy_url="socks5://127.0.0.1:1080",
+                timezone="UTC",
+                model=None,
+                chat_url=None,
+                timeout_s=0.04,
+                poll_interval_ms=10,
+                settle_ms=10,
+                headed=True,
+                max_concurrency=1,
+                on_poll=lambda: None,
+                nudge_prompt="Please call gmd__report_task_done",
+                nudge_wait_s=0.05,
+            )
+        )
+    assert exc_nudge.value.code == "RESPONSE_TIMEOUT"
     assert "https://gemini.google.com/app/chat99" in goto_urls
 
     # 3. DOM activity fingerprint slides watchdog and invokes on_dom_activity while message-content is empty

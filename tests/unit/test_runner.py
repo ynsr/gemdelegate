@@ -986,6 +986,57 @@ def test_execute_ask_persists_chat_url_and_retries_with_continue_on_transient_er
         saved = load_session("retry1", str(tmp_path))
         assert saved is not None and saved.chat_url == "https://gemini.google.com/app/persist123"
 
+        # With transient_retries=1, inactivity RESPONSE_TIMEOUT retries with --continue
+        class _TimeoutOnceBackend(FakeBackend):
+            async def ask(self, **kwargs):
+                self.calls.append(kwargs)
+                if kwargs.get("on_chat_url") is not None:
+                    kwargs["on_chat_url"]("https://gemini.google.com/app/timeout_retry1")
+                m = re.search(r'task_id="([^"]+)"', kwargs["prompt"])
+                assert m is not None
+                if len(self.calls) == 1:
+                    raise GemdelegateError("RESPONSE_TIMEOUT", "Gemini response timed out after 900s", "increase")
+                report_task_done(m.group(1), outcome="completed", summary="recovered after timeout")
+                return AskResponse(
+                    response="recovered after timeout",
+                    model=kwargs.get("model"),
+                    chat_url="https://gemini.google.com/app/timeout_retry1",
+                )
+
+        fb_to = _TimeoutOnceBackend()
+        res_to = execute_ask(
+            cfg,
+            prompt_arg="Long job",
+            cwd=tmp_path,
+            backend=fb_to,
+            geoip_transport=tz_t,
+            hub_transport=hub_ok,
+        )
+        assert res_to.status == "ok" and res_to.summary == "recovered after timeout"
+        assert len(fb_to.calls) == 2 and fb_to.calls[1]["is_continuation"] is True
+
+        # Hard-ceiling RESPONSE_TIMEOUT (max_task_duration_s) must NOT retry even with transient_retries=1
+        fb_hard = FakeBackend(
+            chunks=[],
+            chat_url="https://gemini.google.com/app/hard_ceiling",
+            fail_after_chunks=GemdelegateError(
+                "RESPONSE_TIMEOUT",
+                "Gemini response exceeded hard ceiling max_task_duration_s=60.0s",
+                "increase limits.max_task_duration_s",
+            ),
+        )
+        with pytest.raises(GemdelegateError) as exc_hard:
+            execute_ask(
+                cfg,
+                prompt_arg="Hard ceiling",
+                cwd=tmp_path,
+                backend=fb_hard,
+                geoip_transport=tz_t,
+                hub_transport=hub_ok,
+            )
+        assert exc_hard.value.code == "RESPONSE_TIMEOUT"
+        assert len(fb_hard.calls) == 1
+
         # With transient_retries=0, does not retry, but chat_url is still persisted for manual --continue
         cfg.limits.transient_retries = 0
         fb_no_retry = FakeBackend(

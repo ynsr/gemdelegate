@@ -28,6 +28,7 @@ from .dom_extract import (
     prepare_composer_prompt,
     read_new_response,
     read_response_activity_fingerprint,
+    snapshot_activity_containers,
     snapshot_responses,
 )
 from .dom_inspect import IDENTITY_SELECTORS, dump_page_dom
@@ -722,6 +723,7 @@ class PlaywrightBackend(GeminiBackend):
                     )
 
                 before_count, _before_last_fp = await snapshot_responses(page, self.selectors.response_container)
+                before_activity_count = await snapshot_activity_containers(page)
 
                 await prepare_composer_prompt(
                     page,
@@ -809,10 +811,10 @@ class PlaywrightBackend(GeminiBackend):
                             deadline = last_change + timeout_s
                             if on_dom_activity is not None:
                                 on_dom_activity()
-                        if on_delta is not None:
+                        if on_delta is not None and not is_transient_ui_error(current_text):
                             on_delta(delta)
                     elif not nudged:
-                        act_fp = await read_response_activity_fingerprint(page, before_count)
+                        act_fp = await read_response_activity_fingerprint(page, before_activity_count)
                         if act_fp and act_fp != last_activity_fp:
                             last_activity_fp = act_fp
                             last_change = time.monotonic()
@@ -829,7 +831,7 @@ class PlaywrightBackend(GeminiBackend):
                         )
                     else:
                         card_visible = await self._any_visible_now(page, self.selectors.approval_card)
-                    if card_visible and not nudged:
+                    if card_visible and approval_tracker is not None and not nudged:
                         last_change = time.monotonic()
                         deadline = last_change + timeout_s
                         if on_dom_activity is not None:
@@ -849,6 +851,8 @@ class PlaywrightBackend(GeminiBackend):
                                     last_change = time.monotonic()
                                     if not nudged:
                                         deadline = last_change + timeout_s
+                                    if on_delta is not None:
+                                        on_delta(reloaded_txt)
                                     continue
                             raise GemdelegateError(
                                 "TRANSIENT_UI_ERROR",
@@ -867,6 +871,8 @@ class PlaywrightBackend(GeminiBackend):
                                         response=pre_nudge_reply.strip(), model=model, chat_url=page.url
                                     )
                                 before_count, _ = await snapshot_responses(page, self.selectors.response_container)
+                                before_activity_count = await snapshot_activity_containers(page)
+                                last_activity_fp = ""
                                 await self._click_and_pace(nudge_composer)
                                 await self._input_prompt(page, nudge_composer, nudge_prompt)
                                 nudge_send = await self._first_visible(
@@ -906,8 +912,16 @@ class PlaywrightBackend(GeminiBackend):
                     still_busy = (
                         await self._any_visible_now(page, self.selectors.stop_button)
                         or await self._any_visible_now(page, self.selectors.tool_activity_indicator)
+                        or await self._any_visible_now(page, self.selectors.approval_card)
                     )
-                    if reloaded_txt and not is_transient_ui_error(reloaded_txt) and not still_busy:
+                    if (
+                        reloaded_txt
+                        and not is_transient_ui_error(reloaded_txt)
+                        and not still_busy
+                        and not (on_poll is not None and nudge_prompt)
+                    ):
+                        if on_delta is not None and len(reloaded_txt) > len(emitted):
+                            on_delta(reloaded_txt[len(emitted) :])
                         return AskResponse(response=reloaded_txt.strip(), model=model, chat_url=reload_u)
 
                 stop_btn = await self._first_visible(page, self.selectors.stop_button, timeout_ms=1000)
