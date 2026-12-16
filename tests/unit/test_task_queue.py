@@ -165,3 +165,63 @@ def test_build_inline_prompt_variants():
     assert "Workspace:" not in bare
     assert bare.startswith("Just text\n\n")
     assert "gmd__report_task_done" in bare
+
+
+def test_report_task_progress_slides_ttl_and_updates_record(tmp_path, monkeypatch) -> None:
+    from gemdelegate import task_queue as tq
+
+    monkeypatch.setenv("GEMDELEGATE_STATE_DIR", str(tmp_path))
+    rec = tq.enqueue_task("Do work", repo_path=None, workspace_roots={}, ttl_s=900, now=1000.0)
+    prog = tq.report_task_progress(
+        rec.task_id,
+        progress_percent=40,
+        status_summary="Running tests",
+        estimated_remaining_seconds=300,
+        now=1600.0,
+    )
+    assert prog.progress_percent == 40
+    updated = tq.get_task(rec.task_id)
+    assert updated is not None
+    assert updated.progress_count == 1
+    assert updated.last_activity_at == 1600.0
+    assert updated.expires_at == 2500.0
+
+
+def test_touch_fail_and_cancel_failed_behavior(tmp_path, monkeypatch) -> None:
+    from gemdelegate import task_queue as tq
+
+    monkeypatch.setenv("GEMDELEGATE_STATE_DIR", str(tmp_path))
+    rec = tq.enqueue_task("Do work", repo_path=None, workspace_roots={}, ttl_s=900, now=1000.0)
+    assert tq.touch_task_activity(rec.task_id, now=1500.0) is True
+    failed = tq.fail_task(rec.task_id, reason="inactivity timeout", now=2500.0)
+    assert failed.status == "failed"
+    assert tq.touch_task_activity(rec.task_id, now=2501.0) is False
+    with pytest.raises(ValueError, match="failed"):
+        tq.cancel_task(rec.task_id, now=2502.0)
+    with pytest.raises(ValueError, match="inactivity timeout"):
+        tq.report_task_progress(rec.task_id, progress_percent=50, status_summary="late", now=2502.0)
+    with pytest.raises(ValueError, match="inactivity timeout"):
+        tq.report_task_done(rec.task_id, outcome="completed", summary="late", now=2502.0)
+
+
+def test_load_worker_skill_and_build_inline_prompt(tmp_path) -> None:
+    from gemdelegate import task_queue as tq
+    from gemdelegate.errors import GemdelegateError
+
+    skill = tq.load_worker_skill()
+    assert "No human approvals are needed." in skill
+    assert "gmd__report_task_progress" in skill
+    assert "GemBridge" in skill
+    initial = tq.build_inline_prompt(
+        "Fix bug", "abc12345", workspace_hint="repo", worker_skill=skill, include_skill=True
+    )
+    assert "No human approvals are needed." in initial
+    assert "gmd__report_task_progress" in initial
+    cont = tq.build_inline_prompt(
+        "Follow up", "abc12345", worker_skill=skill, include_mention=False, include_skill=False
+    )
+    assert skill not in cont
+    assert "gmd__report_task_progress" in cont
+    with pytest.raises(GemdelegateError) as exc_info:
+        tq.load_worker_skill(str(tmp_path / "missing.md"))
+    assert exc_info.value.code == "CONFIG_ERROR"

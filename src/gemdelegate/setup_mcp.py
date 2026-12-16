@@ -151,7 +151,7 @@ def run_setup(
     ui_url = derive_gembridge_ui_url(cfg.mcp.gembridge_health_url)
     next_steps = [
         f"Open GemBridge UI ({ui_url}) -> Local MCP Hub -> click 'Scan local MCPs'",
-        "Import 'gmd' in Direct mode and confirm gmd__report_task_done appears",
+        "Import 'gmd' in Direct mode and confirm gmd__report_task_progress & gmd__report_task_done appear",
         "In Gemini Web (@Gembridge settings), click 'Sync schema'",
     ]
     return {

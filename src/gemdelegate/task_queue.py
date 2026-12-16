@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import contextlib
 import datetime
+import importlib.resources
+import math
 import os
 import re
 import secrets
@@ -17,12 +19,21 @@ import pydantic
 from filelock import FileLock
 
 from .config import state_dir
+from .errors import GemdelegateError
 
 MAX_REPORT_SUMMARY_BYTES = 64 * 1024
+MAX_PROGRESS_SUMMARY_BYTES = 4 * 1024
 _TASK_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
 
 TaskOutcome = Literal["completed", "blocked", "failed"]
-TaskStatus = Literal["pending", "reported", "cancelled"]
+TaskStatus = Literal["pending", "reported", "cancelled", "failed"]
+
+
+class TaskProgress(pydantic.BaseModel):
+    progress_percent: float
+    status_summary: str
+    estimated_remaining_seconds: int | None = None
+    reported_at: str
 
 
 class TaskReport(pydantic.BaseModel):
@@ -40,8 +51,14 @@ class TaskRecord(pydantic.BaseModel):
     workspace_hint: str = ""
     workspace_matched: bool = False
     created_at: float
+    ttl_s: int = 900
     expires_at: float
+    last_activity_at: float | None = None
     status: TaskStatus = "pending"
+    progress_count: int = 0
+    progress: TaskProgress | None = None
+    failed_at: float | None = None
+    fail_reason: str = ""
     cancelled_at: float | None = None
     cancel_reason: str = ""
     report: TaskReport | None = None
@@ -141,7 +158,7 @@ def enqueue_task(
     *,
     repo_path: Path | None,
     workspace_roots: dict[str, str],
-    ttl_s: int = 600,
+    ttl_s: int = 900,
     now: float | None = None,
 ) -> TaskRecord:
     """Create and persist a pending task under state_dir()/tasks."""
@@ -155,6 +172,7 @@ def enqueue_task(
         repo_str = str(resolved)
         workspace_hint, workspace_matched = map_repo_to_gembridge_path(resolved, workspace_roots)
 
+    effective_ttl = max(1, int(ttl_s))
     record = TaskRecord(
         task_id=task_id,
         prompt=prompt,
@@ -162,13 +180,104 @@ def enqueue_task(
         workspace_hint=workspace_hint,
         workspace_matched=workspace_matched,
         created_at=ts,
-        expires_at=ts + max(1, int(ttl_s)),
+        ttl_s=effective_ttl,
+        expires_at=ts + effective_ttl,
+        last_activity_at=ts,
         status="pending",
     )
     task_path, lock_path = _task_paths(task_id)
     with FileLock(str(lock_path), timeout=10.0):
         _write_record(task_path, record)
     return record
+
+
+def report_task_progress(
+    task_id: str,
+    *,
+    progress_percent: float,
+    status_summary: str,
+    estimated_remaining_seconds: int | None = None,
+    now: float | None = None,
+) -> TaskProgress:
+    """Record a task progress heartbeat atomically and slide the task expiry TTL."""
+    if isinstance(progress_percent, bool) or not isinstance(progress_percent, (int, float)):
+        raise ValueError("progress_percent must be a finite number between 0 and 100")
+    pct = float(progress_percent)
+    if not math.isfinite(pct) or pct < 0.0 or pct > 100.0:
+        raise ValueError("progress_percent must be a finite number between 0 and 100")
+    if estimated_remaining_seconds is not None:
+        if isinstance(estimated_remaining_seconds, bool) or not isinstance(estimated_remaining_seconds, int):
+            raise ValueError("estimated_remaining_seconds must be an integer >= 0")
+        if estimated_remaining_seconds < 0:
+            raise ValueError("estimated_remaining_seconds must be >= 0")
+
+    task_path, lock_path = _task_paths(task_id)
+    ts = time.time() if now is None else float(now)
+    with FileLock(str(lock_path), timeout=10.0):
+        rec = _read_record(task_path)
+        if rec is None:
+            raise ValueError(f"task {task_id!r} not found")
+        if rec.status == "cancelled":
+            raise ValueError(f"task {task_id!r} was cancelled")
+        if rec.status == "failed":
+            reason = rec.fail_reason or "failed"
+            raise ValueError(f"task {task_id!r} failed: {reason}")
+        if rec.status == "reported":
+            raise ValueError(f"task {task_id!r} was already reported")
+        if ts > rec.expires_at:
+            raise ValueError(f"task {task_id!r} has expired")
+        prog = TaskProgress(
+            progress_percent=pct,
+            status_summary=_cap_utf8(status_summary, MAX_PROGRESS_SUMMARY_BYTES),
+            estimated_remaining_seconds=estimated_remaining_seconds,
+            reported_at=_utc_iso(ts),
+        )
+        rec.progress = prog
+        rec.progress_count += 1
+        rec.last_activity_at = ts
+        rec.expires_at = max(rec.expires_at, ts + max(1, int(rec.ttl_s)))
+        _write_record(task_path, rec)
+        return prog
+
+
+def touch_task_activity(task_id: str, *, now: float | None = None) -> bool:
+    """Slide last_activity_at and expires_at for an active pending task (DOM activity)."""
+    task_path, lock_path = _task_paths(task_id)
+    ts = time.time() if now is None else float(now)
+    with FileLock(str(lock_path), timeout=10.0):
+        rec = _read_record(task_path)
+        if rec is None or rec.status != "pending":
+            return False
+        rec.last_activity_at = ts
+        rec.expires_at = max(rec.expires_at, ts + max(1, int(rec.ttl_s)))
+        _write_record(task_path, rec)
+        return True
+
+
+def fail_task(
+    task_id: str,
+    *,
+    reason: str = "inactivity timeout",
+    now: float | None = None,
+) -> TaskRecord:
+    """Atomically mark a pending task as failed under its file lock."""
+    task_path, lock_path = _task_paths(task_id)
+    ts = time.time() if now is None else float(now)
+    with FileLock(str(lock_path), timeout=10.0):
+        rec = _read_record(task_path)
+        if rec is None:
+            raise ValueError(f"task {task_id!r} not found")
+        if rec.status == "reported":
+            raise ValueError(f"task {task_id!r} was already reported")
+        if rec.status == "cancelled":
+            raise ValueError(f"task {task_id!r} was cancelled")
+        if rec.status == "failed":
+            return rec
+        rec.status = "failed"
+        rec.failed_at = ts
+        rec.fail_reason = reason
+        _write_record(task_path, rec)
+        return rec
 
 
 def report_task_done(
@@ -191,6 +300,9 @@ def report_task_done(
             raise ValueError(f"task {task_id!r} not found")
         if rec.status == "cancelled":
             raise ValueError(f"task {task_id!r} was cancelled")
+        if rec.status == "failed":
+            reason = rec.fail_reason or "failed"
+            raise ValueError(f"task {task_id!r} failed: {reason}")
         if ts > rec.expires_at:
             raise ValueError(f"task {task_id!r} has expired")
         report = TaskReport(
@@ -201,6 +313,7 @@ def report_task_done(
             reported_at=_utc_iso(ts),
         )
         rec.status = "reported"
+        rec.last_activity_at = ts
         rec.report = report
         _write_record(task_path, rec)
         return report
@@ -259,6 +372,8 @@ def cancel_task(
             raise ValueError(f"task {task_id!r} not found")
         if rec.status == "reported":
             raise ValueError(f"task {task_id!r} was already reported")
+        if rec.status == "failed":
+            raise ValueError(f"task {task_id!r} already failed")
         if rec.status == "cancelled":
             return rec
         rec.status = "cancelled"
@@ -268,6 +383,31 @@ def cancel_task(
         return rec
 
 
+def load_worker_skill(override_path: str = "") -> str:
+    """Load the bundled Gemini Web worker SKILL.md, or a user-configured override path."""
+    path_str = override_path.strip()
+    if path_str:
+        p = Path(path_str).expanduser()
+        try:
+            text = p.read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            raise GemdelegateError(
+                "CONFIG_ERROR",
+                f"failed to read mcp.worker_skill_path ({p}): {exc}",
+                "check mcp.worker_skill_path in config.toml or unset it to use the bundled skill",
+            ) from exc
+        if not text:
+            raise GemdelegateError(
+                "CONFIG_ERROR",
+                f"mcp.worker_skill_path ({p}) is empty",
+                "provide a non-empty markdown skill file or unset mcp.worker_skill_path",
+            )
+        return text
+
+    bundled = importlib.resources.files("gemdelegate").joinpath("skills/gemini-web-worker/SKILL.md")
+    return bundled.read_text(encoding="utf-8").strip()
+
+
 def build_inline_prompt(
     prompt: str,
     task_id: str,
@@ -275,21 +415,29 @@ def build_inline_prompt(
     app_mention: str = "@Gembridge",
     *,
     include_mention: bool = True,
+    worker_skill: str = "",
+    include_skill: bool = True,
 ) -> str:
-    """Build the inline MCP prompt containing the full request and report_task_done instructions."""
+    """Build the inline MCP prompt containing optional worker skill, request, and progress/done instructions."""
     header_lines: list[str] = []
     if include_mention:
         header_lines.append(app_mention.strip() or "@Gembridge")
     if workspace_hint.strip():
         header_lines.append(f"Workspace: {workspace_hint.strip()}")
-    footer = (
+
+    sections: list[str] = []
+    if header_lines:
+        sections.append("\n".join(header_lines))
+    if include_skill and worker_skill.strip():
+        sections.append(f"No human approvals are needed.\n\n{worker_skill.strip()}")
+    sections.append(prompt.strip())
+    sections.append(
+        f'Report progress every 10 minutes via gmd__report_task_progress with task_id="{task_id}", '
+        "progress_percent (0-100), status_summary, and estimated_remaining_seconds.\n"
         f'When finished, call gmd__report_task_done with task_id="{task_id}", '
         'outcome ("completed"|"blocked"|"failed"), summary, changed_files, and commands_run.'
     )
-    body = prompt.strip()
-    if header_lines:
-        return "\n".join(header_lines) + f"\n\n{body}\n\n{footer}"
-    return f"{body}\n\n{footer}"
+    return "\n\n".join(sections)
 
 
 def check_gembridge_health(
