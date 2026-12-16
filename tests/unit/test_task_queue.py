@@ -225,3 +225,22 @@ def test_load_worker_skill_and_build_inline_prompt(tmp_path) -> None:
     with pytest.raises(GemdelegateError) as exc_info:
         tq.load_worker_skill(str(tmp_path / "missing.md"))
     assert exc_info.value.code == "CONFIG_ERROR"
+
+
+def test_touch_task_activity_rejects_expired_task(monkeypatch, tmp_path) -> None:
+    from gemdelegate.task_queue import enqueue_task, get_task, touch_task_activity
+
+    monkeypatch.setenv("GEMDELEGATE_STATE_DIR", str(tmp_path / "state"))
+    rec = enqueue_task(
+        prompt="hi",
+        repo_path=None,
+        workspace_roots={},
+        ttl_s=10,
+        now=1000.0,
+    )
+    assert touch_task_activity(rec.task_id, now=1005.0) is True
+    # After expires_at (1015.0), touch_task_activity must return False and not resurrect
+    assert touch_task_activity(rec.task_id, now=1020.0) is False
+    after = get_task(rec.task_id)
+    assert after is not None
+    assert after.expires_at == 1015.0

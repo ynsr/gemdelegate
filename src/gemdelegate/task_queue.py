@@ -246,7 +246,7 @@ def touch_task_activity(task_id: str, *, now: float | None = None) -> bool:
     ts = time.time() if now is None else float(now)
     with FileLock(str(lock_path), timeout=10.0):
         rec = _read_record(task_path)
-        if rec is None or rec.status != "pending":
+        if rec is None or rec.status != "pending" or ts > rec.expires_at:
             return False
         rec.last_activity_at = ts
         rec.expires_at = max(rec.expires_at, ts + max(1, int(rec.ttl_s)))

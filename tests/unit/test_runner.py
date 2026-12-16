@@ -723,6 +723,66 @@ def test_execute_ask_worker_skill_ui_mode_and_timeout_marks_failed(monkeypatch, 
         assert rec is not None
         assert rec.status == "failed"
         assert rec.fail_reason == "inactivity timeout"
+
+        # 4. _check_progress_activity, _on_dom_activity throttling (low monotonic clock), and timeout race
+        progress_events: list[tuple[str, float, str, int | None]] = []
+        touch_calls: list[str] = []
+        mono_t = [5.0]  # low monotonic clock (< 30.0) to verify first delta touches immediately
+
+        monkeypatch.setattr("gemdelegate.runner.time.monotonic", lambda: mono_t[0])
+        orig_touch = __import__("gemdelegate.task_queue", fromlist=["touch_task_activity"]).touch_task_activity
+
+        def _spy_touch(tid: str, **kw):
+            touch_calls.append(tid)
+            return orig_touch(tid, **kw)
+
+        monkeypatch.setattr("gemdelegate.runner.touch_task_activity", _spy_touch)
+
+        class _CallbackBackend(FakeBackend):
+            async def ask(self, **kwargs):
+                tid = kwargs["task_id"]
+                assert tid is not None
+                on_act = kwargs["on_activity_check"]
+                on_dom = kwargs["on_dom_activity"]
+                assert on_act is not None and on_dom is not None
+
+                # First DOM delta at t=5.0 touches immediately
+                on_dom()
+                # Second DOM delta at t=15.0 is throttled (< 30s)
+                mono_t[0] = 15.0
+                on_dom()
+                # Third DOM delta at t=40.0 touches again (>= 30s)
+                mono_t[0] = 40.0
+                on_dom()
+
+                # Progress report triggers on_activity_check -> on_progress callback
+                from gemdelegate.task_queue import report_task_progress
+
+                assert on_act() is False
+                report_task_progress(
+                    tid, progress_percent=50.0, status_summary="Halfway", estimated_remaining_seconds=60
+                )
+                assert on_act() is True
+                assert on_act() is False  # already seen
+
+                # Simulate race: task reported done just before RESPONSE_TIMEOUT is raised
+                report_task_done(tid, outcome="completed", summary="raced done")
+                raise GemdelegateError("RESPONSE_TIMEOUT", "raced timeout", "retry")
+
+        with pytest.raises(GemdelegateError) as exc_race:
+            execute_ask(
+                cfg,
+                prompt_arg="Callback test",
+                cwd=tmp_path,
+                backend=_CallbackBackend(),
+                geoip_transport=tz_t,
+                hub_transport=hub_ok,
+                on_progress=lambda tid, pct, summ, eta: progress_events.append((tid, pct, summ, eta)),
+            )
+        assert exc_race.value.code == "RESPONSE_TIMEOUT"
+        assert len(touch_calls) == 2
+        assert len(progress_events) == 1
+        assert progress_events[0][1:] == (50.0, "Halfway", 60)
     finally:
         stop.set()
         t.join(timeout=1.0)

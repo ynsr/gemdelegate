@@ -208,7 +208,7 @@ def register_cli_help_catalog() -> None:
                 examples=("gmd task status", "gmd task status abc12345 --json"),
             ),
             "task cancel": HelpMeta(
-                summary="Cancel a pending or claimed MCP task.",
+                summary="Cancel a pending MCP task.",
                 safety=("mutates-local", "idempotent"),
                 required="<task_id>",
                 key_flags="--reason, --json",

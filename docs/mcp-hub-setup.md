@@ -135,17 +135,12 @@ Review the per-field report (`task_mode_button`, `composer`, `send_button`, `mod
    ```
    - **Pass criteria:** Card is clicked automatically after `click_delay_ms`, `approvals_audit.jsonl` records `click_always` for `Gembridge`, and `result.status == "ok"`.
 
-#### T6 — Payload Size Cap (Pull Mode) & `report_task_done`
-1. Verify local rejection of oversized prompt (>44,000 bytes) in pull mode before any browser call:
-   ```bash
-   python3 -c 'print("x" * 45000)' | gmd ask --profile <dev-profile> --pull-task --json
-   ```
-   - **Pass criteria:** Fails immediately with `INVALID_INPUT` (no browser prompt sent; daily prompt budget not consumed).
-2. Run a normal workspace task under `~/dev` (`@dev`) to verify workspace mapping and `report_task_done`:
+#### T6 — Workspace Mapping & `report_task_done`
+1. Run a normal workspace task under `~/dev` (`@dev`) to verify workspace mapping and `report_task_done`:
    ```bash
    gmd ask --profile <dev-profile> --repo ~/dev/<test-repo> --json "Summarize the README in 2 bullets and report via report_task_done."
    ```
-   - **Pass criteria:** JSON output contains `status: "ok"`, `outcome: "completed"`, non-empty `task_id`, `summary`, and `untrusted: true`. Re-querying the same `task_id` via `get_pending_task` is rejected (single-use claim).
+   - **Pass criteria:** JSON output contains `status: "ok"`, `outcome: "completed"`, non-empty `task_id`, `summary`, and `untrusted: true`. Re-reporting the same `task_id` via `report_task_done` is rejected (single-use completion).
 
 #### T7 — Signed-In Account DOM Verification
 1. Verify normal signed-in run passes `verify_account_identity` (`.identity.json` matches DOM email).

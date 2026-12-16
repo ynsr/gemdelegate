@@ -209,7 +209,7 @@ def _run_turn(
             nudge_wait_s = ctx.cfg.mcp.nudge_wait_s
 
         last_seen_progress_count = 0
-        last_dom_touch = 0.0
+        last_dom_touch: float | None = None
 
         def _poll_task() -> AskResponse | None:
             nonlocal reported
@@ -240,7 +240,7 @@ def _run_turn(
             nonlocal last_dom_touch
             assert task is not None
             now_mono = time.monotonic()
-            if now_mono - last_dom_touch < 30.0:
+            if last_dom_touch is not None and now_mono - last_dom_touch < 30.0:
                 return
             last_dom_touch = now_mono
             with contextlib.suppress(ValueError, OSError):
@@ -637,6 +637,7 @@ def execute_status(
             headed=cfg.browser.headed_default,
             keep_alive=cfg.browser.keep_alive,
             webrtc_js_patch=cfg.browser.webrtc_js_patch,
+            page_load_timeout_s=float(cfg.limits.page_load_timeout_s),
         )
     )
     slots = active_slot_count(pdir, prof.max_concurrency)
