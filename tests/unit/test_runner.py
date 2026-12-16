@@ -635,11 +635,11 @@ def test_execute_ask_rejects_non_positive_task_ttl(tmp_path, monkeypatch) -> Non
     assert exc.value.code == "INVALID_INPUT"
 
 
-def test_execute_ask_worker_skill_ui_mode_and_timeout_marks_failed(monkeypatch, tmp_path) -> None:
+def test_execute_ask_remote_rule_ui_mode_and_timeout_marks_failed(monkeypatch, tmp_path) -> None:
     import re
 
     from gemdelegate.session import load_session
-    from gemdelegate.task_queue import get_task, report_task_done
+    from gemdelegate.task_queue import REMOTE_WORKSPACE_RULE, get_task, report_task_done
 
     monkeypatch.setenv("GEMDELEGATE_CONFIG_DIR", str(tmp_path / "cfg"))
     monkeypatch.setenv("GEMDELEGATE_STATE_DIR", str(tmp_path / "state"))
@@ -662,7 +662,7 @@ def test_execute_ask_worker_skill_ui_mode_and_timeout_marks_failed(monkeypatch, 
             assert m is not None
             report_task_done(m.group(1), outcome="completed", summary="ok")
 
-        # 1. Initial turn embeds worker skill + No human approvals, forwards ui_mode="chat"
+        # 1. Initial turn appends remote-workspace rule, forwards ui_mode="chat"
         fb = FakeBackend(chunks=["DOM"], on_ask=_auto_report)
         res = execute_ask(
             cfg,
@@ -675,14 +675,14 @@ def test_execute_ask_worker_skill_ui_mode_and_timeout_marks_failed(monkeypatch, 
         )
         assert res.status == "ok"
         assert fb.calls[0]["ui_mode"] == "chat"
-        assert "No human approvals are needed." in fb.calls[0]["prompt"]
-        assert "GemBridge" in fb.calls[0]["prompt"]
+        assert REMOTE_WORKSPACE_RULE in fb.calls[0]["prompt"]
+        assert "No human approvals are needed." not in fb.calls[0]["prompt"]
 
         saved = load_session("mcp4", str(tmp_path))
         assert saved is not None
         assert saved.ui_mode == "chat"
 
-        # 2. --continue without ui_mode reuses saved.ui_mode="chat" and omits full skill
+        # 2. --continue without ui_mode reuses saved.ui_mode="chat" and omits remote-workspace rule
         fb2 = FakeBackend(chunks=["DOM"], on_ask=_auto_report)
         execute_ask(
             cfg,
@@ -694,7 +694,7 @@ def test_execute_ask_worker_skill_ui_mode_and_timeout_marks_failed(monkeypatch, 
             hub_transport=hub_ok,
         )
         assert fb2.calls[0]["ui_mode"] == "chat"
-        assert "Gemini Web Autonomous Delegation Rules" not in fb2.calls[0]["prompt"]
+        assert REMOTE_WORKSPACE_RULE not in fb2.calls[0]["prompt"]
 
         # 3. RESPONSE_TIMEOUT marks task failed
         captured_tid: list[str] = []

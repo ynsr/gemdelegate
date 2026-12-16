@@ -41,7 +41,6 @@ from .task_queue import (
     enqueue_task,
     fail_task,
     get_task,
-    load_worker_skill,
     read_task_report,
     touch_task_activity,
 )
@@ -167,7 +166,6 @@ class _TurnContext:
     tracker: ApprovalTracker
     use_mcp: bool
     ui_mode: UiMode
-    worker_skill: str
     no_nudge: bool
     repo_path: str | None
     dump_dom: Path | None
@@ -229,8 +227,7 @@ def _run_turn(
             workspace_hint=task.workspace_hint,
             app_mention=ctx.cfg.mcp.app_mention,
             include_mention=include_mention,
-            worker_skill=ctx.worker_skill,
-            include_skill=not is_continuation,
+            is_continuation=is_continuation,
         )
         if ctx.cfg.mcp.nudge_enabled and not ctx.no_nudge:
             mention = ctx.cfg.mcp.app_mention.strip() or "@Gembridge"
@@ -541,7 +538,6 @@ def execute_ask(
                 thinking_level, acquired.profile, cfg, ui_mode=effective_ui_mode
             )
 
-            worker_skill = load_worker_skill(cfg.mcp.worker_skill_path) if use_mcp else ""
             effective_timeout = timeout_s if timeout_s is not None else float(cfg.limits.timeout_s)
             effective_ttl = resolve_task_ttl_s(cfg.mcp.task_ttl_s, effective_timeout, task_ttl_s)
 
@@ -569,7 +565,6 @@ def execute_ask(
                 tracker=tracker,
                 use_mcp=use_mcp,
                 ui_mode=effective_ui_mode,
-                worker_skill=worker_skill,
                 no_nudge=no_nudge,
                 repo_path=prepared.repo_path,
                 dump_dom=dump_dom,

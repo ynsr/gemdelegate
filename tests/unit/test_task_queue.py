@@ -138,6 +138,8 @@ def test_gembridge_health():
 
 
 def test_build_inline_prompt_variants():
+    from gemdelegate.task_queue import REMOTE_WORKSPACE_RULE
+
     full = build_inline_prompt(
         "Fix the failing test",
         "abc12345",
@@ -146,7 +148,9 @@ def test_build_inline_prompt_variants():
         include_mention=True,
     )
     assert full.startswith("@Gembridge\nWorkspace: personal/gemdelegate\n\nFix the failing test\n\n")
+    assert REMOTE_WORKSPACE_RULE in full
     assert 'task_id="abc12345"' in full
+    assert "gmd__report_task_progress" in full
     assert "gmd__report_task_done" in full
     assert "gmd__get_pending_task" not in full
 
@@ -155,15 +159,19 @@ def test_build_inline_prompt_variants():
         "abc12345",
         workspace_hint="personal/gemdelegate",
         include_mention=False,
+        is_continuation=True,
     )
     assert "@Gembridge" not in no_mention
     assert no_mention.startswith("Workspace: personal/gemdelegate\n\nFollow up\n\n")
+    assert REMOTE_WORKSPACE_RULE not in no_mention
+    assert "gmd__report_task_progress" in no_mention
     assert "gmd__report_task_done" in no_mention
 
     bare = build_inline_prompt("Just text", "abc12345", workspace_hint="", include_mention=False)
     assert "@Gembridge" not in bare
     assert "Workspace:" not in bare
     assert bare.startswith("Just text\n\n")
+    assert REMOTE_WORKSPACE_RULE in bare
     assert "gmd__report_task_done" in bare
 
 
@@ -202,29 +210,6 @@ def test_touch_fail_and_cancel_failed_behavior(tmp_path, monkeypatch) -> None:
         tq.report_task_progress(rec.task_id, progress_percent=50, status_summary="late", now=2502.0)
     with pytest.raises(ValueError, match="inactivity timeout"):
         tq.report_task_done(rec.task_id, outcome="completed", summary="late", now=2502.0)
-
-
-def test_load_worker_skill_and_build_inline_prompt(tmp_path) -> None:
-    from gemdelegate import task_queue as tq
-    from gemdelegate.errors import GemdelegateError
-
-    skill = tq.load_worker_skill()
-    assert "No human approvals are needed." in skill
-    assert "gmd__report_task_progress" in skill
-    assert "GemBridge" in skill
-    initial = tq.build_inline_prompt(
-        "Fix bug", "abc12345", workspace_hint="repo", worker_skill=skill, include_skill=True
-    )
-    assert "No human approvals are needed." in initial
-    assert "gmd__report_task_progress" in initial
-    cont = tq.build_inline_prompt(
-        "Follow up", "abc12345", worker_skill=skill, include_mention=False, include_skill=False
-    )
-    assert skill not in cont
-    assert "gmd__report_task_progress" in cont
-    with pytest.raises(GemdelegateError) as exc_info:
-        tq.load_worker_skill(str(tmp_path / "missing.md"))
-    assert exc_info.value.code == "CONFIG_ERROR"
 
 
 def test_touch_task_activity_rejects_expired_task(monkeypatch, tmp_path) -> None:

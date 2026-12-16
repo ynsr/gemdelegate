@@ -2,7 +2,7 @@
 
 `gemdelegate` (`gmd`) integrates with [`GemBridge`](https://github.com/mingzi206-gh/GemBridge) using Browser-UI inline prompt delivery:
 
-1. `gmd ask` registers a task in the local task queue (`state_dir()/tasks/<task_id>.json`) and sends the full prompt (plus `@Gembridge`, mapped `Workspace:` hint, bundled autonomous worker skill with `"No human approvals are needed."`, and `gmd__report_task_progress` / `gmd__report_task_done` instructions) directly in Gemini Web.
+1. `gmd ask` registers a task in the local task queue (`state_dir()/tasks/<task_id>.json`) and sends the full prompt (plus `@Gembridge`, mapped `Workspace:` hint, remote GemBridge workspace rule on initial turns, and `gmd__report_task_progress` / `gmd__report_task_done` instructions) directly in Gemini Web.
 2. Gemini Web invokes `GemBridge` over OAuth 2.1 + public HTTPS (see [tunnels.md](tunnels.md)).
 3. `GemBridge`'s Local MCP Hub (**Direct** mode) bridges `gmd mcp-stdio` as server `gmd`, exposing `gmd__report_task_progress` and `gmd__report_task_done`.
 4. `gmd` handles `@Gembridge` approval cards (M5b), slides the 15-minute inactivity timeout on `report_task_progress` heartbeats or DOM activity, receives the structured completion report from `report_task_done` (or falls back to DOM settle if unreported), and emits the result (`untrusted=true`).
@@ -42,7 +42,6 @@ enabled = true
 app_mention = "@Gembridge"
 gembridge_health_url = "http://127.0.0.1:8787/health"
 task_ttl_s = 900
-worker_skill_path = ""
 
 [mcp.workspace_roots]
 "" = "~/projects"

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import datetime
-import importlib.resources
 import math
 import os
 import re
@@ -19,10 +18,13 @@ import pydantic
 from filelock import FileLock
 
 from .config import state_dir
-from .errors import GemdelegateError
 
 MAX_REPORT_SUMMARY_BYTES = 64 * 1024
 MAX_PROGRESS_SUMMARY_BYTES = 4 * 1024
+REMOTE_WORKSPACE_RULE = (
+    "If a requested CLI tool, repository file, or skill is not available in your local environment, "
+    "use the connected GemBridge MCP server tools to inspect, edit, and run commands on the remote machine workspace."
+)
 _TASK_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
 
 TaskOutcome = Literal["completed", "blocked", "failed"]
@@ -383,31 +385,6 @@ def cancel_task(
         return rec
 
 
-def load_worker_skill(override_path: str = "") -> str:
-    """Load the bundled Gemini Web worker SKILL.md, or a user-configured override path."""
-    path_str = override_path.strip()
-    if path_str:
-        p = Path(path_str).expanduser()
-        try:
-            text = p.read_text(encoding="utf-8").strip()
-        except OSError as exc:
-            raise GemdelegateError(
-                "CONFIG_ERROR",
-                f"failed to read mcp.worker_skill_path ({p}): {exc}",
-                "check mcp.worker_skill_path in config.toml or unset it to use the bundled skill",
-            ) from exc
-        if not text:
-            raise GemdelegateError(
-                "CONFIG_ERROR",
-                f"mcp.worker_skill_path ({p}) is empty",
-                "provide a non-empty markdown skill file or unset mcp.worker_skill_path",
-            )
-        return text
-
-    bundled = importlib.resources.files("gemdelegate").joinpath("skills/gemini-web-worker/SKILL.md")
-    return bundled.read_text(encoding="utf-8").strip()
-
-
 def build_inline_prompt(
     prompt: str,
     task_id: str,
@@ -415,10 +392,9 @@ def build_inline_prompt(
     app_mention: str = "@Gembridge",
     *,
     include_mention: bool = True,
-    worker_skill: str = "",
-    include_skill: bool = True,
+    is_continuation: bool = False,
 ) -> str:
-    """Build the inline MCP prompt containing optional worker skill, request, and progress/done instructions."""
+    """Build the inline MCP prompt with request, optional remote-workspace rule, and progress/done instructions."""
     header_lines: list[str] = []
     if include_mention:
         header_lines.append(app_mention.strip() or "@Gembridge")
@@ -428,9 +404,9 @@ def build_inline_prompt(
     sections: list[str] = []
     if header_lines:
         sections.append("\n".join(header_lines))
-    if include_skill and worker_skill.strip():
-        sections.append(f"No human approvals are needed.\n\n{worker_skill.strip()}")
     sections.append(prompt.strip())
+    if not is_continuation:
+        sections.append(REMOTE_WORKSPACE_RULE)
     sections.append(
         f'Report progress every 10 minutes via gmd__report_task_progress with task_id="{task_id}", '
         "progress_percent (0-100), status_summary, and estimated_remaining_seconds.\n"

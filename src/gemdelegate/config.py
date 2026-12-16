@@ -166,7 +166,6 @@ class McpConfig(pydantic.BaseModel):
     app_mention: str = "@Gembridge"
     gembridge_health_url: str = "http://127.0.0.1:8787/health"
     task_ttl_s: int = 900
-    worker_skill_path: str = ""
     workspace_roots: dict[str, str] = pydantic.Field(
         default_factory=lambda: {"": "~/projects", "@dev": "~/dev"}
     )

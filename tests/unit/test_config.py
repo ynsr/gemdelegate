@@ -229,7 +229,6 @@ def test_new_default_timeouts_delays_and_mode() -> None:
     assert cfg.limits.submit_delay_max_s == 2.0
     assert cfg.limits.default_mode == "task"
     assert cfg.mcp.task_ttl_s == 900
-    assert cfg.mcp.worker_skill_path == ""
 
 
 def test_limits_submit_delay_and_page_load_validation() -> None:
@@ -245,7 +244,10 @@ def test_removed_mcp_keys_fail_with_config_error(monkeypatch, tmp_path) -> None:
     cfg_dir = tmp_path / "cfg"
     cfg_dir.mkdir(parents=True, exist_ok=True)
     cfg_file = cfg_dir / "config.toml"
-    cfg_file.write_text('[mcp]\ntask_delivery = "pull"\nmax_prompt_bytes = 44000\n', encoding="utf-8")
+    cfg_file.write_text(
+        '[mcp]\ntask_delivery = "pull"\nmax_prompt_bytes = 44000\nworker_skill_path = "/tmp/skill.md"\n',
+        encoding="utf-8",
+    )
     monkeypatch.setenv("GEMDELEGATE_CONFIG_DIR", str(cfg_dir))
     with pytest.raises(GemdelegateError) as exc_info:
         load_config()
