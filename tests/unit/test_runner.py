@@ -635,11 +635,11 @@ def test_execute_ask_rejects_non_positive_task_ttl(tmp_path, monkeypatch) -> Non
     assert exc.value.code == "INVALID_INPUT"
 
 
-def test_execute_ask_worker_skill_ui_mode_and_timeout_marks_failed(monkeypatch, tmp_path) -> None:
+def test_execute_ask_remote_rule_ui_mode_and_timeout_marks_failed(monkeypatch, tmp_path) -> None:
     import re
 
     from gemdelegate.session import load_session
-    from gemdelegate.task_queue import get_task, report_task_done
+    from gemdelegate.task_queue import REMOTE_WORKSPACE_RULE, get_task, report_task_done
 
     monkeypatch.setenv("GEMDELEGATE_CONFIG_DIR", str(tmp_path / "cfg"))
     monkeypatch.setenv("GEMDELEGATE_STATE_DIR", str(tmp_path / "state"))
@@ -662,7 +662,7 @@ def test_execute_ask_worker_skill_ui_mode_and_timeout_marks_failed(monkeypatch, 
             assert m is not None
             report_task_done(m.group(1), outcome="completed", summary="ok")
 
-        # 1. Initial turn embeds worker skill + No human approvals, forwards ui_mode="chat"
+        # 1. Initial turn appends remote-workspace rule, forwards ui_mode="chat"
         fb = FakeBackend(chunks=["DOM"], on_ask=_auto_report)
         res = execute_ask(
             cfg,
@@ -675,14 +675,14 @@ def test_execute_ask_worker_skill_ui_mode_and_timeout_marks_failed(monkeypatch, 
         )
         assert res.status == "ok"
         assert fb.calls[0]["ui_mode"] == "chat"
-        assert "No human approvals are needed." in fb.calls[0]["prompt"]
-        assert "GemBridge" in fb.calls[0]["prompt"]
+        assert REMOTE_WORKSPACE_RULE in fb.calls[0]["prompt"]
+        assert "No human approvals are needed." not in fb.calls[0]["prompt"]
 
         saved = load_session("mcp4", str(tmp_path))
         assert saved is not None
         assert saved.ui_mode == "chat"
 
-        # 2. --continue without ui_mode reuses saved.ui_mode="chat" and omits full skill
+        # 2. --continue without ui_mode reuses saved.ui_mode="chat" and omits remote-workspace rule
         fb2 = FakeBackend(chunks=["DOM"], on_ask=_auto_report)
         execute_ask(
             cfg,
@@ -694,7 +694,7 @@ def test_execute_ask_worker_skill_ui_mode_and_timeout_marks_failed(monkeypatch, 
             hub_transport=hub_ok,
         )
         assert fb2.calls[0]["ui_mode"] == "chat"
-        assert "Gemini Web Autonomous Delegation Rules" not in fb2.calls[0]["prompt"]
+        assert REMOTE_WORKSPACE_RULE not in fb2.calls[0]["prompt"]
 
         # 3. RESPONSE_TIMEOUT marks task failed
         captured_tid: list[str] = []
@@ -915,3 +915,148 @@ def test_select_thinking_level_already_selected_and_submenu() -> None:
         )
     )
     assert clicked == ["Neon", "Thinking level", "Medium"]
+
+
+def test_execute_ask_persists_chat_url_and_retries_with_continue_on_transient_error(
+    monkeypatch, tmp_path
+) -> None:
+    import re
+
+    from gemdelegate.backend import AskResponse
+    from gemdelegate.session import load_session
+    from gemdelegate.task_queue import REMOTE_WORKSPACE_RULE, get_task, report_task_done
+
+    monkeypatch.setenv("GEMDELEGATE_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setenv("GEMDELEGATE_STATE_DIR", str(tmp_path / "state"))
+    port, t, stop = _start_socks5_ok()
+    try:
+        pdir = tmp_path / "data" / "profiles" / "retry1"
+        cfg = Config(
+            default_profile="retry1",
+            profiles={"retry1": ProfileConfig(type="paid", user_data_dir=str(pdir))},
+        )
+        cfg.proxy.url = f"socks5://127.0.0.1:{port}"
+        cfg.pacing.min_delay_s = 0.0
+        tz_t = httpx.MockTransport(
+            lambda _req: httpx.Response(200, json={"ip": "1.2.3.4", "timezone": "America/New_York"})
+        )
+        hub_ok = httpx.MockTransport(lambda _req: httpx.Response(200, json={"status": "ok"}))
+
+        captured_tids: list[str] = []
+
+        class _FlakyBackend(FakeBackend):
+            async def ask(self, **kwargs):
+                self.calls.append(kwargs)
+                if kwargs.get("on_chat_url") is not None:
+                    kwargs["on_chat_url"]("https://gemini.google.com/app/persist123")
+                m = re.search(r'task_id="([^"]+)"', kwargs["prompt"])
+                assert m is not None
+                captured_tids.append(m.group(1))
+                if len(self.calls) == 1:
+                    raise GemdelegateError("TRANSIENT_UI_ERROR", "Gemini can't respond right now.", "retry")
+                report_task_done(m.group(1), outcome="completed", summary="recovered via continue")
+                return AskResponse(
+                    response="recovered via continue",
+                    model=kwargs.get("model"),
+                    chat_url="https://gemini.google.com/app/persist123",
+                )
+
+        fb = _FlakyBackend()
+        res = execute_ask(
+            cfg,
+            prompt_arg="Run analysis",
+            cwd=tmp_path,
+            backend=fb,
+            geoip_transport=tz_t,
+            hub_transport=hub_ok,
+        )
+        assert res.status == "ok"
+        assert res.summary == "recovered via continue"
+        assert len(fb.calls) == 2
+        # Attempt 1 was initial turn; attempt 2 retried in the SAME chat_url with --continue semantics
+        assert fb.calls[0]["is_continuation"] is False
+        assert REMOTE_WORKSPACE_RULE in fb.calls[0]["prompt"]
+        assert fb.calls[1]["is_continuation"] is True
+        assert fb.calls[1]["chat_url"] == "https://gemini.google.com/app/persist123"
+        assert REMOTE_WORKSPACE_RULE not in fb.calls[1]["prompt"]
+        assert "@Gembridge" not in fb.calls[1]["prompt"]
+        # Failed attempt 1 task was marked failed; session was persisted
+        rec0 = get_task(captured_tids[0])
+        assert rec0 is not None and rec0.status == "failed" and rec0.fail_reason == "transient UI error"
+        saved = load_session("retry1", str(tmp_path))
+        assert saved is not None and saved.chat_url == "https://gemini.google.com/app/persist123"
+
+        # With transient_retries=1, inactivity RESPONSE_TIMEOUT retries with --continue
+        class _TimeoutOnceBackend(FakeBackend):
+            async def ask(self, **kwargs):
+                self.calls.append(kwargs)
+                if kwargs.get("on_chat_url") is not None:
+                    kwargs["on_chat_url"]("https://gemini.google.com/app/timeout_retry1")
+                m = re.search(r'task_id="([^"]+)"', kwargs["prompt"])
+                assert m is not None
+                if len(self.calls) == 1:
+                    raise GemdelegateError("RESPONSE_TIMEOUT", "Gemini response timed out after 900s", "increase")
+                report_task_done(m.group(1), outcome="completed", summary="recovered after timeout")
+                return AskResponse(
+                    response="recovered after timeout",
+                    model=kwargs.get("model"),
+                    chat_url="https://gemini.google.com/app/timeout_retry1",
+                )
+
+        fb_to = _TimeoutOnceBackend()
+        res_to = execute_ask(
+            cfg,
+            prompt_arg="Long job",
+            cwd=tmp_path,
+            backend=fb_to,
+            geoip_transport=tz_t,
+            hub_transport=hub_ok,
+        )
+        assert res_to.status == "ok" and res_to.summary == "recovered after timeout"
+        assert len(fb_to.calls) == 2 and fb_to.calls[1]["is_continuation"] is True
+
+        # Hard-ceiling RESPONSE_TIMEOUT (max_task_duration_s) must NOT retry even with transient_retries=1
+        fb_hard = FakeBackend(
+            chunks=[],
+            chat_url="https://gemini.google.com/app/hard_ceiling",
+            fail_after_chunks=GemdelegateError(
+                "RESPONSE_TIMEOUT",
+                "Gemini response exceeded hard ceiling max_task_duration_s=60.0s",
+                "increase limits.max_task_duration_s",
+            ),
+        )
+        with pytest.raises(GemdelegateError) as exc_hard:
+            execute_ask(
+                cfg,
+                prompt_arg="Hard ceiling",
+                cwd=tmp_path,
+                backend=fb_hard,
+                geoip_transport=tz_t,
+                hub_transport=hub_ok,
+            )
+        assert exc_hard.value.code == "RESPONSE_TIMEOUT"
+        assert len(fb_hard.calls) == 1
+
+        # With transient_retries=0, does not retry, but chat_url is still persisted for manual --continue
+        cfg.limits.transient_retries = 0
+        fb_no_retry = FakeBackend(
+            chunks=[],
+            chat_url="https://gemini.google.com/app/saved_on_timeout",
+            fail_after_chunks=GemdelegateError("RESPONSE_TIMEOUT", "timed out", "increase --timeout"),
+        )
+        with pytest.raises(GemdelegateError) as exc_nr:
+            execute_ask(
+                cfg,
+                prompt_arg="Slow",
+                cwd=tmp_path,
+                backend=fb_no_retry,
+                geoip_transport=tz_t,
+                hub_transport=hub_ok,
+            )
+        assert exc_nr.value.code == "RESPONSE_TIMEOUT"
+        assert len(fb_no_retry.calls) == 1
+        saved2 = load_session("retry1", str(tmp_path))
+        assert saved2 is not None and saved2.chat_url == "https://gemini.google.com/app/saved_on_timeout"
+    finally:
+        stop.set()
+        t.join(timeout=2)
