@@ -2,7 +2,7 @@
 
 **Issue:** `ynsr/gemdelegate#7`  
 **Date:** 2026-12-16  
-**Status:** Draft (awaiting user review)
+**Status:** Approved (plan ready for implementation)
 
 ---
 
