@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import random
 import re
 import sys
 import time
@@ -20,8 +21,8 @@ from .browser_cdp import build_chromium_args as build_chromium_args
 from .browser_cdp import close_profile_browser as _close_profile_browser
 from .browser_cdp import ensure_cdp_browser, launch_standalone_login, resolve_browser_binary, shutdown_idle_browser
 from .browser_cdp import patch_webrtc_preferences as patch_webrtc_preferences
-from .config import SelectorsConfig, TypingMode
-from .dom_extract import ensure_task_mode, read_new_response, snapshot_responses
+from .config import SelectorsConfig, TypingMode, UiMode
+from .dom_extract import ensure_ui_mode, prepare_composer_prompt, read_new_response, snapshot_responses
 from .dom_inspect import IDENTITY_SELECTORS, dump_page_dom
 from .errors import GemdelegateError
 from .model_match import (
@@ -106,6 +107,11 @@ class GeminiBackend(ABC):
         dump_dom_dir: Path | None = None,
         nudge_prompt: str | None = None, nudge_wait_s: float = 0.0,
         is_continuation: bool = False,
+        page_load_timeout_s: float = 120.0,
+        ui_mode: UiMode = "task",
+        on_activity_check: Callable[[], bool] | None = None,
+        on_dom_activity: Callable[[], None] | None = None,
+        max_task_duration_s: float = 0.0,
     ) -> AskResponse: ...
 
     @abstractmethod
@@ -114,6 +120,7 @@ class GeminiBackend(ABC):
         browser_binary: str = "", extra_args: list[str] | None = None,
         password_store: str = "basic", headed: bool = True, keep_alive: bool = True,
         webrtc_js_patch: bool = False,
+        page_load_timeout_s: float = 120.0,
     ) -> bool: ...
 
     last_page_lang: str | None = None
@@ -161,12 +168,20 @@ class FakeBackend(GeminiBackend):
         dump_dom_dir: Path | None = None,
         nudge_prompt: str | None = None, nudge_wait_s: float = 0.0,
         is_continuation: bool = False,
+        page_load_timeout_s: float = 120.0,
+        ui_mode: UiMode = "task",
+        on_activity_check: Callable[[], bool] | None = None,
+        on_dom_activity: Callable[[], None] | None = None,
+        max_task_duration_s: float = 0.0,
     ) -> AskResponse:
         self.calls.append({
             "prompt": prompt, "model": model, "chat_url": chat_url, "proxy_url": proxy_url, "timezone": timezone,
             "headed": headed, "webrtc_js_patch": webrtc_js_patch, "keep_alive": keep_alive,
             "approval_tracker": approval_tracker, "profile_name": profile_name, "task_id": task_id,
             "nudge_prompt": nudge_prompt, "nudge_wait_s": nudge_wait_s, "is_continuation": is_continuation,
+            "page_load_timeout_s": page_load_timeout_s, "ui_mode": ui_mode,
+            "max_task_duration_s": max_task_duration_s,
+            "on_activity_check": on_activity_check, "on_dom_activity": on_dom_activity,
         })
         if self.fail_before_stream is not None:
             raise self.fail_before_stream
@@ -192,6 +207,7 @@ class FakeBackend(GeminiBackend):
         browser_binary: str = "", extra_args: list[str] | None = None,
         password_store: str = "basic", headed: bool = True, keep_alive: bool = True,
         webrtc_js_patch: bool = False,
+        page_load_timeout_s: float = 120.0,
     ) -> bool:
         self.last_page_lang = self.page_lang
         return self.authenticated
@@ -220,13 +236,25 @@ class PlaywrightBackend(GeminiBackend):
         pace_after_click_s: float = 0.0,
         typing_mode: TypingMode = "insert",
         type_delay_ms: int = 45,
+        submit_delay_min_s: float = 0.0,
+        submit_delay_max_s: float = 0.0,
+        uniform_fn: Callable[[float, float], float] = random.uniform,
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self.selectors: SelectorSet = build_selectors(selector_overrides)
         self.pace_after_click_s = max(0.0, float(pace_after_click_s))
         self.typing_mode: TypingMode = typing_mode
         self.type_delay_ms = max(0, int(type_delay_ms))
+        self.submit_delay_min_s = max(0.0, float(submit_delay_min_s))
+        self.submit_delay_max_s = max(self.submit_delay_min_s, float(submit_delay_max_s))
+        self._uniform_fn = uniform_fn
         self._sleep_fn = sleep_fn
+
+    async def _pre_submit_delay(self) -> None:
+        if self.submit_delay_max_s > 0.0:
+            delay = max(0.0, float(self._uniform_fn(self.submit_delay_min_s, self.submit_delay_max_s)))
+            if delay > 0.0:
+                await self._sleep_fn(delay)
 
     async def _wait_actionable(self, loc: Any, timeout_ms: int = 3000) -> None:
         if hasattr(loc, "wait_for"):
@@ -307,6 +335,9 @@ class PlaywrightBackend(GeminiBackend):
         if page is None:
             page = await ctx.new_page()
             created_new = True
+        if hasattr(page, "bring_to_front"):
+            with contextlib.suppress(Exception):
+                await page.bring_to_front()
         if webrtc_js_patch and not getattr(page, "_gmd_webrtc_patched", False):
             await page.add_init_script(WEBRTC_DISABLE_INIT_SCRIPT)
             with contextlib.suppress(Exception):
@@ -589,6 +620,11 @@ class PlaywrightBackend(GeminiBackend):
         dump_dom_dir: Path | None = None,
         nudge_prompt: str | None = None, nudge_wait_s: float = 0.0,
         is_continuation: bool = False,
+        page_load_timeout_s: float = 120.0,
+        ui_mode: UiMode = "task",
+        on_activity_check: Callable[[], bool] | None = None,
+        on_dom_activity: Callable[[], None] | None = None,
+        max_task_duration_s: float = 0.0,
     ) -> AskResponse:
         from playwright.async_api import async_playwright
 
@@ -618,13 +654,13 @@ class PlaywrightBackend(GeminiBackend):
                     page.on("response", _on_response)
 
                 target_url = chat_url or GEMINI_APP_URL
-                same_chat = bool(
-                    is_continuation
-                    and chat_url
-                    and str(getattr(page, "url", "")).rstrip("/") == chat_url.rstrip("/")
-                )
-                if not same_chat:
-                    await page.goto(target_url, wait_until="domcontentloaded", timeout=30000)
+                current_url = str(getattr(page, "url", "")).rstrip("/")
+                if current_url != target_url.rstrip("/"):
+                    await page.goto(
+                        target_url,
+                        wait_until="domcontentloaded",
+                        timeout=max(1000, int(page_load_timeout_s * 1000)),
+                    )
                 await self._check_page_state(page, http_statuses)
                 await self._verify_page_identity(page, profile_dir, forbidden_emails_sha256)
                 await self._handle_known_or_unknown_dialogs(page)
@@ -636,9 +672,11 @@ class PlaywrightBackend(GeminiBackend):
                         "UI_SELECTOR_FAILED", "prompt composer not found", "verify session with `gmd status`"
                     )
 
-                await ensure_task_mode(
+                await ensure_ui_mode(
                     page,
-                    self.selectors.task_mode_button,
+                    ui_mode,
+                    task_selectors=self.selectors.task_mode_button,
+                    chat_selectors=self.selectors.chat_mode_button,
                     first_visible=self._first_visible,
                     required=chat_url is None and not is_continuation,
                     pace_after_click_s=self.pace_after_click_s,
@@ -650,8 +688,14 @@ class PlaywrightBackend(GeminiBackend):
 
                 before_count, _before_last_fp = await snapshot_responses(page, self.selectors.response_container)
 
-                await self._click_and_pace(composer)
-                await self._input_prompt(page, composer, prompt)
+                await prepare_composer_prompt(
+                    page,
+                    composer,
+                    prompt,
+                    click_and_pace=self._click_and_pace,
+                    input_prompt=self._input_prompt,
+                )
+                await self._pre_submit_delay()
                 send_btn = await self._first_visible(page, self.selectors.send_button, timeout_ms=3000)
                 if send_btn is not None:
                     await self._click_and_pace(send_btn)
@@ -659,20 +703,24 @@ class PlaywrightBackend(GeminiBackend):
                     await composer.press("Enter")
                     await self._pace_after_click()
 
-                deadline = time.monotonic() + timeout_s
+                started_at = time.monotonic()
+                hard_deadline = started_at + max_task_duration_s if max_task_duration_s > 0.0 else None
+                deadline = started_at + timeout_s
                 emitted = ""
                 pre_nudge_reply = ""
-                last_change = time.monotonic()
+                last_change = started_at
                 saw_response = False
                 nudged = False
                 stability = ReplyStability()
 
-                while time.monotonic() < deadline:
+                while time.monotonic() < deadline and (hard_deadline is None or time.monotonic() < hard_deadline):
                     await self._check_page_state(page, http_statuses)
                     if on_poll is not None and (early := on_poll()) is not None:
                         return AskResponse(
                             response=early.response, model=early.model or model, chat_url=early.chat_url or page.url
                         )
+                    if on_activity_check is not None and on_activity_check() and not nudged:
+                        deadline = time.monotonic() + timeout_s
                     latest = await read_new_response(page, self.selectors.response_container, before_count)
                     current_text = ""
                     if latest is not None:
@@ -682,6 +730,10 @@ class PlaywrightBackend(GeminiBackend):
                         delta = current_text[len(emitted) :]
                         emitted = current_text
                         last_change = time.monotonic()
+                        if not nudged:
+                            deadline = last_change + timeout_s
+                            if on_dom_activity is not None:
+                                on_dom_activity()
                         if on_delta is not None:
                             on_delta(delta)
 
@@ -736,6 +788,11 @@ class PlaywrightBackend(GeminiBackend):
                     reply_text = (emitted or pre_nudge_reply).strip()
                     return AskResponse(response=reply_text, model=model, chat_url=page.url)
 
+                stop_btn = await self._first_visible(page, self.selectors.stop_button, timeout_ms=1000)
+                if stop_btn is not None:
+                    with contextlib.suppress(Exception):
+                        await stop_btn.click()
+
                 raise GemdelegateError(
                     "RESPONSE_TIMEOUT", f"Gemini response timed out after {timeout_s}s", "increase --timeout"
                 )
@@ -758,6 +815,7 @@ class PlaywrightBackend(GeminiBackend):
         browser_binary: str = "", extra_args: list[str] | None = None,
         password_store: str = "basic", headed: bool = True, keep_alive: bool = True,
         webrtc_js_patch: bool = False,
+        page_load_timeout_s: float = 120.0,
     ) -> bool:
         from playwright.async_api import async_playwright
 
@@ -776,7 +834,11 @@ class PlaywrightBackend(GeminiBackend):
                 page, _ = await self._acquire_page(
                     browser, timezone, webrtc_js_patch=webrtc_js_patch, reuse_tab=reuse_tab
                 )
-                await page.goto(GEMINI_APP_URL, wait_until="domcontentloaded", timeout=30000)
+                await page.goto(
+                    GEMINI_APP_URL,
+                    wait_until="domcontentloaded",
+                    timeout=max(1000, int(page_load_timeout_s * 1000)),
+                )
                 self.last_page_lang = None
                 with contextlib.suppress(Exception):
                     lang_val = await page.evaluate("() => document.documentElement.lang || ''")

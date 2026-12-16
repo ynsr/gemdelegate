@@ -1048,3 +1048,204 @@ def test_ensure_task_mode_switches_and_fails_closed():
     with pytest.raises(GemdelegateError) as exc_click:
         asyncio.run(ensure_task_mode(object(), ("btn",), first_visible=_fv_broken, required=True))
     assert exc_click.value.code == "GATE_MISMATCH"
+
+
+def test_pre_submit_delay_uses_uniform_fn_and_skips_when_zero() -> None:
+    from gemdelegate.backend import PlaywrightBackend
+
+    slept: list[float] = []
+
+    async def _fake_sleep(secs: float) -> None:
+        slept.append(secs)
+
+    be_default = PlaywrightBackend(sleep_fn=_fake_sleep)
+    asyncio.run(be_default._pre_submit_delay())
+    assert slept == []
+
+    be_delayed = PlaywrightBackend(
+        submit_delay_min_s=1.0,
+        submit_delay_max_s=2.0,
+        uniform_fn=lambda a, b: 1.42,
+        sleep_fn=_fake_sleep,
+    )
+    asyncio.run(be_delayed._pre_submit_delay())
+    assert slept == [1.42]
+
+
+def test_acquire_page_calls_bring_to_front() -> None:
+    from gemdelegate.backend import PlaywrightBackend
+
+    brought: list[bool] = []
+
+    class _FakePage:
+        url = "https://gemini.google.com/app"
+        _gmd_tz_override = "UTC"
+
+        def is_closed(self) -> bool:
+            return False
+
+        async def bring_to_front(self) -> None:
+            brought.append(True)
+
+    class _FakeCtx:
+        pages = [_FakePage()]
+
+    class _FakeBrowser:
+        contexts = [_FakeCtx()]
+
+    be = PlaywrightBackend()
+    page, created = asyncio.run(be._acquire_page(_FakeBrowser(), "UTC", reuse_tab=True))
+    assert created is False
+    assert page is _FakeCtx.pages[0]
+    assert brought == [True]
+
+
+def test_ask_page_load_timeout_skip_goto_and_stop_on_timeout(monkeypatch, tmp_path) -> None:
+    import types
+
+    import gemdelegate.backend as backend_mod
+    from gemdelegate.backend import PlaywrightBackend
+
+    goto_calls: list[tuple[str, int]] = []
+    stop_clicks: list[bool] = []
+
+    class _FakeLoc:
+        def __init__(self, visible: bool = False, is_stop: bool = False) -> None:
+            self._visible = visible
+            self._is_stop = is_stop
+
+        @property
+        def first(self):
+            return self
+
+        async def wait_for(self, **kwargs) -> None:
+            if not self._visible:
+                raise RuntimeError("not visible")
+
+        async def is_visible(self) -> bool:
+            return self._visible
+
+        async def click(self, **kwargs) -> None:
+            if self._is_stop:
+                stop_clicks.append(True)
+
+        async def inner_text(self) -> str:
+            return ""
+
+        async def fill(self, _val: str) -> None:
+            return None
+
+        async def press(self, _key: str) -> None:
+            return None
+
+        async def count(self) -> int:
+            return 0
+
+    class _FakePage:
+        _gmd_tz_override = "UTC"
+
+        def __init__(self, url: str) -> None:
+            self.url = url
+
+        def is_closed(self) -> bool:
+            return False
+
+        async def bring_to_front(self) -> None:
+            return None
+
+        async def goto(self, url: str, *, wait_until: str = "", timeout: int = 0) -> None:
+            goto_calls.append((url, timeout))
+            self.url = url
+
+        def locator(self, sel: str) -> _FakeLoc:
+            if "rich-textarea" in sel or "Send message" in sel:
+                return _FakeLoc(visible=True)
+            if "Stop response" in sel:
+                return _FakeLoc(visible=True, is_stop=True)
+            return _FakeLoc(visible=False)
+
+    fake_page = _FakePage("https://gemini.google.com/app")
+
+    class _FakeCtx:
+        pages = [fake_page]
+
+    class _FakeBrowser:
+        contexts = [_FakeCtx()]
+
+        async def close(self) -> None:
+            return None
+
+    class _FakeChromium:
+        executable_path = "/usr/bin/chrome"
+
+        async def connect_over_cdp(self, _ws: str) -> _FakeBrowser:
+            return _FakeBrowser()
+
+    class _FakePW:
+        chromium = _FakeChromium()
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    monkeypatch.setattr(backend_mod, "ensure_cdp_browser", lambda *a, **kw: types.SimpleNamespace(ws_url="ws://1"))
+    monkeypatch.setattr(backend_mod, "resolve_browser_binary", lambda *a, **kw: "/usr/bin/chrome")
+    async def _noop(*a, **kw):
+        return True
+    monkeypatch.setattr(backend_mod, "ensure_ui_mode", _noop)
+    monkeypatch.setitem(
+        __import__("sys").modules,
+        "playwright.async_api",
+        types.SimpleNamespace(async_playwright=lambda: _FakePW()),
+    )
+
+    be = PlaywrightBackend()
+    monkeypatch.setattr(be, "_check_page_state", _noop)
+    monkeypatch.setattr(be, "_verify_page_identity", _noop)
+    monkeypatch.setattr(be, "_handle_known_or_unknown_dialogs", lambda *a, **kw: asyncio.sleep(0))
+
+    # Already on https://gemini.google.com/app -> skips page.goto, times out and clicks Stop
+    with pytest.raises(GemdelegateError) as exc_info:
+        asyncio.run(
+            be.ask(
+                prompt="hi",
+                profile_dir=tmp_path,
+                proxy_url="socks5://127.0.0.1:1080",
+                timezone="UTC",
+                model=None,
+                chat_url=None,
+                timeout_s=0.05,
+                poll_interval_ms=10,
+                settle_ms=10,
+                headed=True,
+                max_concurrency=1,
+                page_load_timeout_s=120.0,
+                ui_mode="task",
+            )
+        )
+    assert exc_info.value.code == "RESPONSE_TIMEOUT"
+    assert goto_calls == []
+    assert stop_clicks == [True]
+
+    # Different URL -> calls page.goto with timeout=120000
+    fake_page.url = "https://gemini.google.com/app/other"
+    with pytest.raises(GemdelegateError):
+        asyncio.run(
+            be.ask(
+                prompt="hi",
+                profile_dir=tmp_path,
+                proxy_url="socks5://127.0.0.1:1080",
+                timezone="UTC",
+                model=None,
+                chat_url=None,
+                timeout_s=0.02,
+                poll_interval_ms=10,
+                settle_ms=10,
+                headed=True,
+                max_concurrency=1,
+                page_load_timeout_s=120.0,
+            )
+        )
+    assert goto_calls == [("https://gemini.google.com/app", 120000)]

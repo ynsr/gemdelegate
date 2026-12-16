@@ -302,6 +302,7 @@ def run_doctor(
                     headed=cfg.browser.headed_default,
                     keep_alive=cfg.browser.keep_alive,
                     webrtc_js_patch=cfg.browser.webrtc_js_patch,
+                    page_load_timeout_s=float(cfg.limits.page_load_timeout_s),
                 )
             )
             checks.append(

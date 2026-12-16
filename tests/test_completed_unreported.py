@@ -242,7 +242,7 @@ def test_playwright_backend_sends_single_nudge_then_reports(
         "gemdelegate.backend.ensure_cdp_browser",
         lambda *a, **kw: type("Meta", (), {"ws_url": "ws://127.0.0.1:9222/devtools/browser/1"})(),
     )
-    monkeypatch.setattr("gemdelegate.backend.ensure_task_mode", lambda *a, **kw: asyncio.sleep(0))
+    monkeypatch.setattr("gemdelegate.backend.ensure_ui_mode", lambda *a, **kw: asyncio.sleep(0))
 
     async def _snap(*a: Any, **kw: Any) -> tuple[int, str]:
         return (0, "")
@@ -382,7 +382,7 @@ def test_playwright_backend_missing_nudge_composer_returns_immediately_without_s
         "gemdelegate.backend.ensure_cdp_browser",
         lambda *a, **kw: type("Meta", (), {"ws_url": "ws://127.0.0.1:9222/devtools/browser/1"})(),
     )
-    monkeypatch.setattr("gemdelegate.backend.ensure_task_mode", lambda *a, **kw: asyncio.sleep(0))
+    monkeypatch.setattr("gemdelegate.backend.ensure_ui_mode", lambda *a, **kw: asyncio.sleep(0))
 
     async def _snap(*a: Any, **kw: Any) -> tuple[int, str]:
         return (0, "")
