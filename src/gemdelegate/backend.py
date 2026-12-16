@@ -813,6 +813,12 @@ class PlaywrightBackend(GeminiBackend):
                     with contextlib.suppress(Exception):
                         await stop_btn.click()
 
+                if hard_deadline is not None and time.monotonic() >= hard_deadline:
+                    raise GemdelegateError(
+                        "RESPONSE_TIMEOUT",
+                        f"Gemini response exceeded hard ceiling max_task_duration_s={max_task_duration_s}s",
+                        "increase limits.max_task_duration_s",
+                    )
                 raise GemdelegateError(
                     "RESPONSE_TIMEOUT", f"Gemini response timed out after {timeout_s}s", "increase --timeout"
                 )

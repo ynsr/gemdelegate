@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import NamedTuple, TextIO
 
 import httpx
+from filelock import Timeout
 
 from .acceptance import build_acceptance_retry_prompt, run_acceptance_commands
 from .approvals import ApprovalTracker
@@ -87,6 +88,8 @@ def resolve_model(
     ui_mode: UiMode = "task",
 ) -> str | None:
     if ui_mode == "chat" and profile.type == "free":
+        if cli_model and cli_model.strip():
+            print(f"Warning: --model {cli_model.strip()!r} is ignored in free Chat mode", file=sys.stderr)
         return None
     environ = env if env is not None else os.environ
     for item in (cli_model, environ.get("GEMDELEGATE_MODEL"), profile.default_model):
@@ -105,6 +108,12 @@ def resolve_thinking_level(
     ui_mode: UiMode = "task",
 ) -> ThinkingLevel | None:
     if ui_mode != "chat" or profile.type != "paid":
+        if cli_thinking_level is not None:
+            print(
+                f"Warning: --thinking-level {cli_thinking_level!r} is ignored "
+                f"in {ui_mode} mode on {profile.type} profile",
+                file=sys.stderr,
+            )
         return None
     if cli_thinking_level is not None:
         return cli_thinking_level
@@ -266,7 +275,7 @@ def _run_turn(
             if last_dom_touch is not None and now_mono - last_dom_touch < 30.0:
                 return
             last_dom_touch = now_mono
-            with contextlib.suppress(ValueError, OSError):
+            with contextlib.suppress(ValueError, OSError, Timeout):
                 touch_task_activity(task.task_id)
 
         on_poll_cb = _poll_task
@@ -335,8 +344,9 @@ def _run_turn(
         raise
     except GemdelegateError as exc:
         if exc.code == "RESPONSE_TIMEOUT" and task is not None:
-            with contextlib.suppress(ValueError, OSError):
-                fail_task(task.task_id, reason="inactivity timeout")
+            reason = "hard duration ceiling" if "max_task_duration_s" in exc.message else "inactivity timeout"
+            with contextlib.suppress(ValueError, OSError, Timeout):
+                fail_task(task.task_id, reason=reason)
         if exc.code in HALT_ERROR_CODES:
             halt_profile(
                 ctx.acquired.profile_dir,
@@ -362,7 +372,7 @@ def _run_turn(
             ChatSession(
                 chat_url=effective_url,
                 mentioned_app=(ctx.cfg.mcp.app_mention.strip() or "@Gembridge") if ctx.use_mcp else "",
-                task_mode=ctx.use_mcp,
+                task_mode=(ctx.ui_mode == "task"),
                 ui_mode=ctx.ui_mode,
                 model=ans.model or ctx.model,
                 updated_at=_utc_iso(),
