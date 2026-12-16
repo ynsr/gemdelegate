@@ -21,7 +21,7 @@ import httpx
 from .acceptance import build_acceptance_retry_prompt, run_acceptance_commands
 from .approvals import ApprovalTracker
 from .backend import AskResponse, GeminiBackend, PlaywrightBackend
-from .config import ApprovalMode, Config, ProfileConfig, TaskDelivery, TypingMode
+from .config import ApprovalMode, Config, ProfileConfig, TypingMode
 from .errors import GemdelegateError, SignalTerminated
 from .locking import active_slot_count
 from .model_match import DEFAULT_FALLBACK_MODEL, DEFAULT_FREE_MODEL, excerpt_text
@@ -35,7 +35,6 @@ from .task_queue import (
     TaskRecord,
     TaskReport,
     build_inline_prompt,
-    build_wakeup_prompt,
     cancel_task,
     check_gembridge_health,
     enqueue_task,
@@ -131,7 +130,6 @@ class _TurnContext:
     use_headed: bool
     tracker: ApprovalTracker
     use_mcp: bool
-    task_delivery: TaskDelivery
     no_nudge: bool
     repo_path: str | None
     dump_dom: Path | None
@@ -172,32 +170,25 @@ def _run_turn(
     nudge_wait_s = 0.0
 
     if ctx.use_mcp:
-        is_pull = ctx.task_delivery == "pull"
         repo_p = Path(ctx.repo_path) if ctx.repo_path else None
         task = enqueue_task(
             raw_prompt,
             repo_path=repo_p,
             workspace_roots=ctx.cfg.mcp.workspace_roots,
             ttl_s=ctx.task_ttl_s,
-            max_prompt_bytes=ctx.cfg.mcp.max_prompt_bytes if is_pull else None,
         )
         if warn_workspace and repo_p is not None and not task.workspace_matched:
             print(
                 f"warning: repo path {repo_p} is outside configured mcp.workspace_roots",
                 file=sys.stderr,
             )
-        if is_pull:
-            prompt_to_send = build_wakeup_prompt(
-                task.task_id, ctx.cfg.mcp.app_mention, include_mention=include_mention
-            )
-        else:
-            prompt_to_send = build_inline_prompt(
-                raw_prompt,
-                task.task_id,
-                workspace_hint=task.workspace_hint,
-                app_mention=ctx.cfg.mcp.app_mention,
-                include_mention=include_mention,
-            )
+        prompt_to_send = build_inline_prompt(
+            raw_prompt,
+            task.task_id,
+            workspace_hint=task.workspace_hint,
+            app_mention=ctx.cfg.mcp.app_mention,
+            include_mention=include_mention,
+        )
         if ctx.cfg.mcp.nudge_enabled and not ctx.no_nudge:
             mention = ctx.cfg.mcp.app_mention.strip() or "@Gembridge"
             nudge_prompt = (
@@ -352,7 +343,6 @@ def execute_ask(
     task_ttl_s: int | None = None,
     headed: bool | None = None,
     allow_dom_fallback: bool = False,
-    pull_task: bool = False,
     approval_mode: ApprovalMode | None = None,
     no_nudge: bool = False,
     acceptance: list[str] | None = None,
@@ -464,7 +454,6 @@ def execute_ask(
                 typing_mode=effective_typing_mode,
                 type_delay_ms=cfg.limits.type_delay_ms,
             )
-            effective_delivery: TaskDelivery = "pull" if pull_task else cfg.mcp.task_delivery
             tracker = ApprovalTracker(cfg.approvals, cli_override=approval_mode)
             turn_ctx = _TurnContext(
                 cfg=cfg,
@@ -478,7 +467,6 @@ def execute_ask(
                 use_headed=use_headed,
                 tracker=tracker,
                 use_mcp=use_mcp,
-                task_delivery=effective_delivery,
                 no_nudge=no_nudge,
                 repo_path=prepared.repo_path,
                 dump_dom=dump_dom,

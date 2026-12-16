@@ -59,12 +59,12 @@ def register_cli_help_catalog() -> None:
                 key_flags=(
                     "--file/-f/--prompt-file, --repo/--repo-path, --profile/-p,"
                     " --model/-m/--web-model, --chat-url, --continue, --task-ttl, --headed/--headless,"
-                    " --allow-dom-fallback, --pull-task, --approval-mode, --no-nudge, --acceptance,"
+                    " --allow-dom-fallback, --approval-mode, --no-nudge, --acceptance,"
                     " --acceptance-retries, --acceptance-timeout, --stream, --strict-outcome,"
                     " --dump-dom, --output/-o, --json"
                 ),
                 constraints=(
-                    "MCP inline mode by default (--pull-task for pull mode); --allow-dom-fallback only on MCP hub"
+                    "MCP inline mode via Browser UI; --allow-dom-fallback only on MCP hub"
                     " errors. Never switch profiles on exit 5 or 6."
                 ),
                 examples=(

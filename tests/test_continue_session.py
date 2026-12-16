@@ -22,7 +22,7 @@ from gemdelegate.session import (
     save_session,
     session_path_for,
 )
-from gemdelegate.task_queue import build_wakeup_prompt, report_task_done
+from gemdelegate.task_queue import report_task_done
 
 
 def _mock_geoip_transport() -> httpx.MockTransport:
@@ -154,18 +154,6 @@ class TestSessionStorage:
             load_session("work", None)
         assert exc_info.value.code == "INVALID_INPUT"
         assert exc_info.value.hint.strip() != ""
-
-
-class TestWakeupPrompt:
-    def test_include_mention_true_and_false(self) -> None:
-        with_mention = build_wakeup_prompt("task1234", "@Gembridge", include_mention=True)
-        assert with_mention.startswith("@Gembridge ")
-        assert "task1234" in with_mention
-
-        without_mention = build_wakeup_prompt("task1234", "@Gembridge", include_mention=False)
-        assert "@Gembridge" not in without_mention
-        assert "task1234" in without_mention
-        assert "gmd__get_pending_task" in without_mention
 
 
 class TestContinueRunnerAndCli:

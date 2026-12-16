@@ -217,3 +217,15 @@ def test_save_config_sets_0600_permissions(monkeypatch, tmp_path):
 
 def test_mcp_default_task_ttl_is_30_minutes() -> None:
     assert McpConfig().task_ttl_s == 1800
+
+
+def test_removed_mcp_keys_fail_with_config_error(monkeypatch, tmp_path) -> None:
+    cfg_dir = tmp_path / "cfg"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    cfg_file = cfg_dir / "config.toml"
+    cfg_file.write_text('[mcp]\ntask_delivery = "pull"\nmax_prompt_bytes = 44000\n', encoding="utf-8")
+    monkeypatch.setenv("GEMDELEGATE_CONFIG_DIR", str(cfg_dir))
+    with pytest.raises(GemdelegateError) as exc_info:
+        load_config()
+    assert exc_info.value.code == "CONFIG_ERROR"
+    assert str(cfg_file) in exc_info.value.message

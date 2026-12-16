@@ -12,7 +12,6 @@ from gemdelegate.cli import app
 from gemdelegate.errors import GemdelegateError
 from gemdelegate.task_queue import (
     cancel_task,
-    claim_task,
     enqueue_task,
     get_task,
     list_tasks,
@@ -72,23 +71,15 @@ def test_cancel_task_transitions_and_errors(isolated_env: Path) -> None:
 
     # Already reported task raises ValueError
     t_rep = enqueue_task("p2", repo_path=None, workspace_roots={}, ttl_s=600, now=1000.0)
-    claim_task(t_rep.task_id, now=1005.0)
     report_task_done(t_rep.task_id, outcome="completed", summary="done", now=1010.0)
     with pytest.raises(ValueError, match="reported"):
         cancel_task(t_rep.task_id, now=1015.0)
 
 
-def test_cancelled_task_rejects_claim_and_report(isolated_env: Path) -> None:
-    """Review Focus #2: claim_task and report_task_done after cancel_task must raise and stay cancelled."""
-    t_pending = enqueue_task("cancel before claim", repo_path=None, workspace_roots={}, ttl_s=600, now=2000.0)
+def test_cancelled_task_rejects_report(isolated_env: Path) -> None:
+    """report_task_done after cancel_task must raise and stay cancelled."""
+    t_pending = enqueue_task("cancel before report", repo_path=None, workspace_roots={}, ttl_s=600, now=2000.0)
     cancel_task(t_pending.task_id, reason="user abort", now=2005.0)
-
-    with pytest.raises(ValueError, match="cancelled"):
-        claim_task(t_pending.task_id, now=2010.0)
-    rec = get_task(t_pending.task_id)
-    assert rec is not None
-    assert rec.status == "cancelled"
-    assert rec.claimed_at is None
 
     with pytest.raises(ValueError, match="cancelled"):
         report_task_done(t_pending.task_id, outcome="completed", summary="late", now=2015.0)
@@ -96,18 +87,6 @@ def test_cancelled_task_rejects_claim_and_report(isolated_env: Path) -> None:
     assert rec is not None
     assert rec.status == "cancelled"
     assert rec.report is None
-
-    # Also test claimed -> cancelled -> report_task_done
-    t_claimed = enqueue_task("cancel after claim", repo_path=None, workspace_roots={}, ttl_s=600, now=2000.0)
-    claim_task(t_claimed.task_id, now=2002.0)
-    cancel_task(t_claimed.task_id, reason="timed out by user", now=2006.0)
-
-    with pytest.raises(ValueError, match="cancelled"):
-        report_task_done(t_claimed.task_id, outcome="completed", summary="too late", now=2012.0)
-    rec2 = get_task(t_claimed.task_id)
-    assert rec2 is not None
-    assert rec2.status == "cancelled"
-    assert rec2.report is None
 
 
 def test_cli_task_status_and_cancel(isolated_env: Path) -> None:

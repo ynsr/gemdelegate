@@ -10,32 +10,11 @@ from typing import Any, TextIO, cast
 from filelock import Timeout
 
 from . import __version__
-from .task_queue import TaskOutcome, claim_task, report_task_done
+from .task_queue import TaskOutcome, report_task_done
 
 PROTOCOL_VERSION = "2024-11-05"
 
 TOOLS: list[dict[str, Any]] = [
-    {
-        "name": "get_pending_task",
-        "description": "Fetch and claim a single-use pending gemdelegate task by task_id.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "task_id": {
-                    "type": "string",
-                    "description": "Single-use task identifier from the wake-up prompt.",
-                }
-            },
-            "required": ["task_id"],
-            "additionalProperties": False,
-        },
-        "annotations": {
-            "readOnlyHint": True,
-            "destructiveHint": False,
-            "idempotentHint": False,
-            "openWorldHint": False,
-        },
-    },
     {
         "name": "report_task_done",
         "description": "Report task completion, summary, and modified files back to gemdelegate.",
@@ -76,27 +55,6 @@ def _dispatch_tool_call(
         return _tool_result("tool arguments must be a JSON object", is_error=True)
 
     now = now_fn() if now_fn is not None else None
-
-    if tool_name == "get_pending_task":
-        task_id = arguments.get("task_id")
-        if not isinstance(task_id, str) or not task_id.strip():
-            return _tool_result("missing required string argument: task_id", is_error=True)
-        try:
-            rec = claim_task(task_id.strip(), now=now)
-        except (ValueError, OSError, Timeout) as exc:
-            return _tool_result(str(exc), is_error=True)
-        return _tool_result(
-            {
-                "task_id": rec.task_id,
-                "repo_path": rec.repo_path,
-                "workspace_hint": rec.workspace_hint,
-                "prompt": rec.prompt,
-                "instructions": (
-                    f'When finished, call gmd__report_task_done with task_id="{rec.task_id}", '
-                    'outcome ("completed"|"blocked"|"failed"), summary, changed_files, and commands_run.'
-                ),
-            }
-        )
 
     if tool_name == "report_task_done":
         task_id = arguments.get("task_id")

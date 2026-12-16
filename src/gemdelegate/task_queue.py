@@ -17,14 +17,12 @@ import pydantic
 from filelock import FileLock
 
 from .config import state_dir
-from .errors import GemdelegateError
 
-MAX_TASK_PROMPT_BYTES = 44_000
 MAX_REPORT_SUMMARY_BYTES = 64 * 1024
 _TASK_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
 
 TaskOutcome = Literal["completed", "blocked", "failed"]
-TaskStatus = Literal["pending", "claimed", "reported", "cancelled"]
+TaskStatus = Literal["pending", "reported", "cancelled"]
 
 
 class TaskReport(pydantic.BaseModel):
@@ -44,7 +42,6 @@ class TaskRecord(pydantic.BaseModel):
     created_at: float
     expires_at: float
     status: TaskStatus = "pending"
-    claimed_at: float | None = None
     cancelled_at: float | None = None
     cancel_reason: str = ""
     report: TaskReport | None = None
@@ -145,17 +142,9 @@ def enqueue_task(
     repo_path: Path | None,
     workspace_roots: dict[str, str],
     ttl_s: int = 600,
-    max_prompt_bytes: int | None = MAX_TASK_PROMPT_BYTES,
     now: float | None = None,
 ) -> TaskRecord:
-    """Create and persist a single-use pending task under state_dir()/tasks."""
-    prompt_bytes = len(prompt.encode("utf-8"))
-    if max_prompt_bytes is not None and prompt_bytes > max_prompt_bytes:
-        raise GemdelegateError(
-            "INVALID_INPUT",
-            f"prompt size ({prompt_bytes} bytes) exceeds MCP limit ({max_prompt_bytes} bytes)",
-            "shorten the prompt or pass --allow-dom-fallback",
-        )
+    """Create and persist a pending task under state_dir()/tasks."""
     ts = time.time() if now is None else float(now)
     task_id = secrets.token_hex(8)
     workspace_hint = ""
@@ -180,28 +169,6 @@ def enqueue_task(
     with FileLock(str(lock_path), timeout=10.0):
         _write_record(task_path, record)
     return record
-
-
-def claim_task(task_id: str, *, now: float | None = None) -> TaskRecord:
-    """Single-use claim for a pending task; rejects missing, expired, or already-used tasks."""
-    task_path, lock_path = _task_paths(task_id)
-    ts = time.time() if now is None else float(now)
-    with FileLock(str(lock_path), timeout=10.0):
-        rec = _read_record(task_path)
-        if rec is None:
-            raise ValueError(f"task {task_id!r} not found")
-        if rec.status == "cancelled":
-            raise ValueError(f"task {task_id!r} was cancelled")
-        if ts > rec.expires_at:
-            raise ValueError(f"task {task_id!r} has expired")
-        if rec.status == "claimed":
-            raise ValueError(f"task {task_id!r} was already claimed (single-use)")
-        if rec.status == "reported":
-            raise ValueError(f"task {task_id!r} was already reported")
-        rec.status = "claimed"
-        rec.claimed_at = ts
-        _write_record(task_path, rec)
-        return rec
 
 
 def report_task_done(
@@ -283,7 +250,7 @@ def cancel_task(
     reason: str = "cancelled by user",
     now: float | None = None,
 ) -> TaskRecord:
-    """Atomically cancel a pending or claimed task under its file lock."""
+    """Atomically cancel a pending task under its file lock."""
     task_path, lock_path = _task_paths(task_id)
     ts = time.time() if now is None else float(now)
     with FileLock(str(lock_path), timeout=10.0):
@@ -299,24 +266,6 @@ def cancel_task(
         rec.cancel_reason = reason
         _write_record(task_path, rec)
         return rec
-
-
-def build_wakeup_prompt(
-    task_id: str,
-    app_mention: str = "@Gembridge",
-    *,
-    include_mention: bool = True,
-) -> str:
-    """Build the short wake-up prompt instructing Gemini to pull and report the task."""
-    body = (
-        f'Call gmd__get_pending_task with task_id="{task_id}" to fetch my task, '
-        f"complete it using your workspace tools, and call gmd__report_task_done "
-        f'with task_id="{task_id}" when finished.'
-    )
-    if not include_mention:
-        return body
-    mention = app_mention.strip() or "@Gembridge"
-    return f"{mention} {body}"
 
 
 def build_inline_prompt(

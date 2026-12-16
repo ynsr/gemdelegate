@@ -7,13 +7,10 @@ import stat
 import httpx
 import pytest
 
-from gemdelegate.errors import GemdelegateError
 from gemdelegate.task_queue import (
     MAX_REPORT_SUMMARY_BYTES,
     build_inline_prompt,
-    build_wakeup_prompt,
     check_gembridge_health,
-    claim_task,
     enqueue_task,
     map_repo_to_gembridge_path,
     read_task_report,
@@ -21,7 +18,7 @@ from gemdelegate.task_queue import (
 )
 
 
-def test_enqueue_claim_report_lifecycle_and_permissions(tmp_path):
+def test_enqueue_report_lifecycle_and_permissions(tmp_path):
     projects = tmp_path / "projects"
     repo = projects / "personal" / "gemdelegate"
     repo.mkdir(parents=True)
@@ -43,14 +40,6 @@ def test_enqueue_claim_report_lifecycle_and_permissions(tmp_path):
     assert stat.S_IMODE(task_dir.stat().st_mode) == 0o700
     assert stat.S_IMODE(task_file.stat().st_mode) == 0o600
 
-    claimed = claim_task(rec.task_id, now=1010.0)
-    assert claimed.status == "claimed"
-    assert claimed.prompt == "Fix bug #42"
-
-    # Single-use claim: replay must be rejected
-    with pytest.raises(ValueError, match="already claimed"):
-        claim_task(rec.task_id, now=1011.0)
-
     rep = report_task_done(
         rec.task_id,
         outcome="completed",
@@ -68,10 +57,6 @@ def test_enqueue_claim_report_lifecycle_and_permissions(tmp_path):
     assert polled is not None
     assert polled.summary == "Fixed bug #42"
 
-    # Claiming after report must also be rejected
-    with pytest.raises(ValueError, match="already reported"):
-        claim_task(rec.task_id, now=1025.0)
-
 
 def test_task_ttl_expiry_and_missing_task(tmp_path):
     rec = enqueue_task(
@@ -82,34 +67,20 @@ def test_task_ttl_expiry_and_missing_task(tmp_path):
         now=2000.0,
     )
     with pytest.raises(ValueError, match="expired"):
-        claim_task(rec.task_id, now=2061.0)
-
-    with pytest.raises(ValueError, match="expired"):
         report_task_done(rec.task_id, outcome="completed", summary="late", now=2061.0)
 
     with pytest.raises(ValueError, match="not found"):
-        claim_task("deadbeef1234", now=2005.0)
+        report_task_done("deadbeef1234", outcome="completed", summary="missing", now=2005.0)
 
     assert read_task_report("../etc/passwd") is None
 
 
-def test_enqueue_prompt_size_cap_and_summary_truncation(tmp_path):
+def test_enqueue_large_prompt_and_summary_truncation(tmp_path):
     oversized = "x" * 44_001
-    with pytest.raises(GemdelegateError) as exc_info:
-        enqueue_task(
-            oversized,
-            repo_path=None,
-            workspace_roots={},
-            max_prompt_bytes=44_000,
-        )
-    assert exc_info.value.code == "INVALID_INPUT"
-
-    # max_prompt_bytes=None (inline mode) bypasses the 44 KB MCP pull cap
     rec_large = enqueue_task(
         oversized,
         repo_path=None,
         workspace_roots={},
-        max_prompt_bytes=None,
         now=2999.0,
     )
     assert len(rec_large.prompt) == 44_001
@@ -144,13 +115,7 @@ def test_map_repo_to_gembridge_path_deepest_root_and_unmatched(tmp_path):
     assert mapped == str(outside.resolve())
 
 
-def test_wakeup_prompt_and_gembridge_health():
-    prompt = build_wakeup_prompt("abc12345", "@Gembridge")
-    assert "@Gembridge" in prompt
-    assert 'task_id="abc12345"' in prompt
-    assert "gmd__get_pending_task" in prompt
-    assert "gmd__report_task_done" in prompt
-
+def test_gembridge_health():
     ok_t = httpx.MockTransport(lambda _req: httpx.Response(200, json={"status": "ok"}))
     ok, detail = check_gembridge_health("http://127.0.0.1:8787/health", transport=ok_t)
     assert ok is True

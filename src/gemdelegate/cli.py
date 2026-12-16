@@ -179,10 +179,6 @@ def ask_cmd(
         bool,
         typer.Option("--allow-dom-fallback", help="Fall back to direct DOM mode if GemBridge MCP hub is unavailable"),
     ] = False,
-    pull_task: Annotated[
-        bool,
-        typer.Option("--pull-task", help="Deliver prompt via gmd__get_pending_task instead of inline"),
-    ] = False,
     approval_mode: Annotated[
         ApprovalModeArg | None,
         typer.Option("--approval-mode", help="MCP approval card policy (always_allow|allow_once|manual)"),
@@ -253,7 +249,6 @@ def ask_cmd(
         task_ttl_s=task_ttl,
         headed=headed,
         allow_dom_fallback=allow_dom_fallback,
-        pull_task=pull_task,
         approval_mode=cast(ApprovalMode, approval_mode.value) if approval_mode is not None else None,
         no_nudge=no_nudge,
         acceptance=acceptance,
