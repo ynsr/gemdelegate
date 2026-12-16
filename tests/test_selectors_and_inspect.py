@@ -205,3 +205,12 @@ def test_dom_inspect_identity_selectors_and_stop_button_field() -> None:
     assert stop_report.matched is False
     props = di.proposals(report)
     assert props["stop_button"] == ['button[data-test-id="stop-button"]']
+
+
+def test_chat_mode_button_selectors_default_and_override() -> None:
+    from gemdelegate.config import SelectorsConfig
+    from gemdelegate.selectors import build_selectors
+
+    s = build_selectors(SelectorsConfig(chat_mode_button=['button[aria-label="Custom Chat"]']))
+    assert s.chat_mode_button[0] == 'button[aria-label="Custom Chat"]'
+    assert any("Chat" in sel for sel in s.chat_mode_button[1:])

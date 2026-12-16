@@ -20,6 +20,7 @@ class SelectorSet:
     tool_activity_indicator: tuple[str, ...]
     approval_card: tuple[str, ...]
     task_mode_button: tuple[str, ...]
+    chat_mode_button: tuple[str, ...]
 
 
 _DEFAULTS = SelectorSet(
@@ -95,6 +96,15 @@ _DEFAULTS = SelectorSet(
         'button[aria-label="Task"]',
         'button[aria-label="Task mode"]',
     ),
+    chat_mode_button=(
+        'chat-spark-toggle button:has-text("Chat")',
+        'chat-spark-toggle gem-segmented-button[data-value="0"] button',
+        'button[data-test-id*="chat-mode"]',
+        'button[role="tab"]:text-is("Chat")',
+        '[role="radio"]:text-is("Chat")',
+        'button[aria-label="Chat"]',
+        'button[aria-label="Chat mode"]',
+    ),
 )
 
 
@@ -113,4 +123,5 @@ def build_selectors(overrides: SelectorsConfig | None = None) -> SelectorSet:
         tool_activity_indicator=(*overrides.tool_activity_indicator, *_DEFAULTS.tool_activity_indicator),
         approval_card=(*overrides.approval_card, *_DEFAULTS.approval_card),
         task_mode_button=(*overrides.task_mode_button, *_DEFAULTS.task_mode_button),
+        chat_mode_button=(*overrides.chat_mode_button, *_DEFAULTS.chat_mode_button),
     )
