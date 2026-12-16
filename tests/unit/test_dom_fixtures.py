@@ -545,3 +545,104 @@ def test_ask_waits_for_tool_activity_markdown_and_chat_url_continuation(monkeypa
     # max_concurrency=2 with keep_alive=True disabled tab reuse and closed page in finally
     assert reuse_tab_args == [False]
     assert page_closes == [True]
+
+
+class _FakeTextareaComposer:
+    async def inner_text(self) -> str:
+        return ""
+
+    async def input_value(self) -> str:
+        return "  textarea draft  "
+
+
+class _FakeSimpleComposer:
+    def __init__(self, text: str = "") -> None:
+        self.text = text
+
+    async def inner_text(self) -> str:
+        return self.text
+
+    async def fill(self, value: str) -> None:
+        self.text = value
+
+
+def test_read_composer_text_textarea_and_minimal_locator() -> None:
+    from gemdelegate.dom_extract import read_composer_text
+
+    assert asyncio.run(read_composer_text(_FakeTextareaComposer())) == "textarea draft"
+    assert asyncio.run(read_composer_text(object())) == ""
+
+
+def test_prepare_composer_prompt_empty_reused_replaced() -> None:
+    from gemdelegate.dom_extract import prepare_composer_prompt
+
+    inserted: list[str] = []
+
+    async def _click(_loc) -> None:
+        return None
+
+    async def _input(_page, comp, txt: str) -> None:
+        comp.text = txt
+        inserted.append(txt)
+
+    assert (
+        asyncio.run(
+            prepare_composer_prompt(
+                object(), _FakeSimpleComposer(""), "hello", click_and_pace=_click, input_prompt=_input
+            )
+        )
+        == "inserted"
+    )
+    assert (
+        asyncio.run(
+            prepare_composer_prompt(
+                object(), _FakeSimpleComposer("  hello  "), "hello", click_and_pace=_click, input_prompt=_input
+            )
+        )
+        == "reused"
+    )
+    c3 = _FakeSimpleComposer("stale draft")
+    assert (
+        asyncio.run(
+            prepare_composer_prompt(object(), c3, "new prompt", click_and_pace=_click, input_prompt=_input)
+        )
+        == "replaced"
+    )
+    assert c3.text == "new prompt"
+
+
+def test_ensure_ui_mode_chat_absent_toggle_and_missing_chat_fail_closed() -> None:
+    from gemdelegate.dom_extract import ensure_ui_mode
+
+    async def _none_visible(_page, _sels: tuple[str, ...], timeout_ms: int = 1000):
+        return None
+
+    assert (
+        asyncio.run(
+            ensure_ui_mode(
+                object(),
+                "chat",
+                task_selectors=("t",),
+                chat_selectors=("c",),
+                first_visible=_none_visible,
+                required=True,
+            )
+        )
+        is True
+    )
+
+    async def _only_task_visible(_page, sels: tuple[str, ...], timeout_ms: int = 1000):
+        return object() if sels == ("t",) else None
+
+    with pytest.raises(GemdelegateError) as exc_info:
+        asyncio.run(
+            ensure_ui_mode(
+                object(),
+                "chat",
+                task_selectors=("t",),
+                chat_selectors=("c",),
+                first_visible=_only_task_visible,
+                required=True,
+            )
+        )
+    assert exc_info.value.code == "GATE_MISMATCH"
