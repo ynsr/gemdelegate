@@ -30,6 +30,7 @@ from .model_match import (
     extract_picker_model_label,
     match_model_candidate,
     parse_model_candidates,
+    select_thinking_level,
 )
 from .safety import read_identity_marker, verify_account_identity
 from .selectors import SelectorSet, build_selectors
@@ -98,6 +99,7 @@ class GeminiBackend(ABC):
     @abstractmethod
     async def ask(
         self, *, prompt: str, profile_dir: Path, proxy_url: str, timezone: str, model: str | None,
+        thinking_level: str | None = None,
         chat_url: str | None, timeout_s: float, poll_interval_ms: int, settle_ms: int, headed: bool,
         max_concurrency: int, browser_binary: str = "", extra_args: list[str] | None = None,
         password_store: str = "auto", forbidden_emails_sha256: list[str] | None = None,
@@ -159,6 +161,7 @@ class FakeBackend(GeminiBackend):
 
     async def ask(
         self, *, prompt: str, profile_dir: Path, proxy_url: str, timezone: str, model: str | None,
+        thinking_level: str | None = None,
         chat_url: str | None, timeout_s: float, poll_interval_ms: int, settle_ms: int, headed: bool,
         max_concurrency: int, browser_binary: str = "", extra_args: list[str] | None = None,
         password_store: str = "auto", forbidden_emails_sha256: list[str] | None = None,
@@ -175,7 +178,12 @@ class FakeBackend(GeminiBackend):
         max_task_duration_s: float = 0.0,
     ) -> AskResponse:
         self.calls.append({
-            "prompt": prompt, "model": model, "chat_url": chat_url, "proxy_url": proxy_url, "timezone": timezone,
+            "prompt": prompt,
+            "model": model,
+            "thinking_level": thinking_level,
+            "chat_url": chat_url,
+            "proxy_url": proxy_url,
+            "timezone": timezone,
             "headed": headed, "webrtc_js_patch": webrtc_js_patch, "keep_alive": keep_alive,
             "approval_tracker": approval_tracker, "profile_name": profile_name, "task_id": task_id,
             "nudge_prompt": nudge_prompt, "nudge_wait_s": nudge_wait_s, "is_continuation": is_continuation,
@@ -611,6 +619,7 @@ class PlaywrightBackend(GeminiBackend):
 
     async def ask(
         self, *, prompt: str, profile_dir: Path, proxy_url: str, timezone: str, model: str | None,
+        thinking_level: str | None = None,
         chat_url: str | None, timeout_s: float, poll_interval_ms: int, settle_ms: int, headed: bool,
         max_concurrency: int, browser_binary: str = "", extra_args: list[str] | None = None,
         password_store: str = "auto", forbidden_emails_sha256: list[str] | None = None,
@@ -685,6 +694,17 @@ class PlaywrightBackend(GeminiBackend):
                 composer = await self._first_visible(page, self.selectors.composer, timeout_ms=5000) or composer
                 if model is not None:
                     await self._select_model(page, model)
+                if thinking_level is not None:
+                    await select_thinking_level(
+                        page,
+                        thinking_level,
+                        picker_selectors=self.selectors.model_picker_button,
+                        trigger_selectors=self.selectors.thinking_level_trigger,
+                        option_selectors=self.selectors.thinking_level_option,
+                        first_visible=self._first_visible,
+                        click_and_pace=self._click_and_pace,
+                        is_option_enabled=self._is_option_enabled,
+                    )
 
                 before_count, _before_last_fp = await snapshot_responses(page, self.selectors.response_container)
 

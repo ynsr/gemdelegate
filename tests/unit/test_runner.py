@@ -786,3 +786,132 @@ def test_execute_ask_worker_skill_ui_mode_and_timeout_marks_failed(monkeypatch, 
     finally:
         stop.set()
         t.join(timeout=1.0)
+
+
+def test_resolve_model_and_thinking_level_for_chat_and_task() -> None:
+    from gemdelegate.config import Config, ProfileConfig
+    from gemdelegate.runner import resolve_model, resolve_thinking_level
+
+    cfg = Config()
+    free_p = ProfileConfig(type="free")
+    paid_p = ProfileConfig(type="paid")
+    paid_custom = ProfileConfig(type="paid", default_model="4 Hydrogen", default_thinking_level="high")
+
+    # Free + Chat: model is fixed to Auto -> skip selection (None), no thinking level
+    assert resolve_model(None, free_p, env={}, ui_mode="chat") is None
+    assert resolve_model("Neon", free_p, env={}, ui_mode="chat") is None
+    assert resolve_thinking_level("high", free_p, cfg, ui_mode="chat") is None
+
+    # Free + Task: unchanged default Hydrogen, no thinking level
+    assert resolve_model(None, free_p, env={}, ui_mode="task") == "Hydrogen"
+    assert resolve_thinking_level("high", free_p, cfg, ui_mode="task") is None
+
+    # Paid + Chat: default Neon + Medium thinking level, overridable by profile and CLI
+    assert resolve_model(None, paid_p, env={}, ui_mode="chat") == "Neon"
+    assert resolve_thinking_level(None, paid_p, cfg, ui_mode="chat") == "medium"
+    assert resolve_model(None, paid_custom, env={}, ui_mode="chat") == "4 Hydrogen"
+    assert resolve_thinking_level(None, paid_custom, cfg, ui_mode="chat") == "high"
+    assert resolve_thinking_level("low", paid_custom, cfg, ui_mode="chat") == "low"
+
+    # Paid + Task: unchanged default Neon, Hydrogen; no thinking level
+    assert resolve_model(None, paid_p, env={}, ui_mode="task") == "Neon, Hydrogen"
+    assert resolve_thinking_level("low", paid_p, cfg, ui_mode="task") is None
+
+
+def test_select_thinking_level_already_selected_and_submenu() -> None:
+    import asyncio
+
+    from gemdelegate.model_match import select_thinking_level
+
+    class _FakeBtn:
+        def __init__(self, text: str, aria: str = "") -> None:
+            self.text = text
+            self.aria = aria
+            self.clicks = 0
+
+        async def inner_text(self) -> str:
+            return self.text
+
+        async def get_attribute(self, name: str) -> str:
+            return self.aria if name == "aria-label" else ""
+
+        async def is_visible(self) -> bool:
+            return True
+
+    class _FakeLoc:
+        def __init__(self, items: list[_FakeBtn]) -> None:
+            self._items = items
+
+        async def count(self) -> int:
+            return len(self._items)
+
+        def nth(self, idx: int) -> _FakeBtn:
+            return self._items[idx]
+
+    class _FakePage:
+        def __init__(self, options: list[_FakeBtn]) -> None:
+            self._options = options
+
+        def locator(self, _sel: str) -> _FakeLoc:
+            return _FakeLoc(self._options)
+
+    # 1. Already Medium -> no click
+    picker_med = _FakeBtn("Neon\nMedium", "Open mode picker, currently Neon Medium")
+    clicked: list[str] = []
+
+    async def _first_vis_already(_page, sels, timeout_ms=0):
+        return picker_med if "picker" in sels else None
+
+    async def _click(el):
+        clicked.append(el.text)
+
+    async def _enabled(_el):
+        return True
+
+    asyncio.run(
+        select_thinking_level(
+            _FakePage([]),
+            "medium",
+            picker_selectors=("picker",),
+            trigger_selectors=("trigger",),
+            option_selectors=("opt",),
+            first_visible=_first_vis_already,
+            click_and_pace=_click,
+            is_option_enabled=_enabled,
+        )
+    )
+    assert clicked == []
+
+    # 2. Currently Low -> opens picker, clicks Thinking level, clicks Medium, updates picker
+    picker_low = _FakeBtn("Neon\nLow", "Open mode picker, currently Neon Low")
+    trigger = _FakeBtn("Thinking level")
+    opt_low = _FakeBtn("Low\nFast and efficient")
+    opt_med = _FakeBtn("Medium\nBalanced depth")
+    opt_high = _FakeBtn("High\nExtra thorough")
+
+    async def _first_vis_switch(_page, sels, timeout_ms=0):
+        if "picker" in sels:
+            return picker_low
+        if "trigger" in sels:
+            return trigger
+        return opt_med
+
+    async def _click_switch(el):
+        clicked.append(el.text.splitlines()[0])
+        if el is opt_med:
+            picker_low.text = "Neon\nMedium"
+            picker_low.aria = "Open mode picker, currently Neon Medium"
+
+    asyncio.run(
+        select_thinking_level(
+            _FakePage([opt_low, opt_med, opt_high]),
+            "medium",
+            picker_selectors=("picker",),
+            trigger_selectors=("trigger",),
+            option_selectors=("opt",),
+            first_visible=_first_vis_switch,
+            click_and_pace=_click_switch,
+            is_option_enabled=_enabled,
+        )
+    )
+    assert clicked == ["Neon", "Thinking level", "Medium"]

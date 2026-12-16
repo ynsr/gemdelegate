@@ -21,10 +21,10 @@ import httpx
 from .acceptance import build_acceptance_retry_prompt, run_acceptance_commands
 from .approvals import ApprovalTracker
 from .backend import AskResponse, GeminiBackend, PlaywrightBackend
-from .config import ApprovalMode, Config, ProfileConfig, TypingMode, UiMode
+from .config import ApprovalMode, Config, ProfileConfig, ThinkingLevel, TypingMode, UiMode
 from .errors import GemdelegateError, SignalTerminated
 from .locking import active_slot_count
-from .model_match import DEFAULT_FALLBACK_MODEL, DEFAULT_FREE_MODEL, excerpt_text
+from .model_match import DEFAULT_FALLBACK_MODEL, DEFAULT_FREE_MODEL, DEFAULT_PAID_CHAT_MODEL, excerpt_text
 from .pacing import enforce_pacing
 from .pool import AcquiredProfile, resolve_and_acquire_profile, resolve_profile_for_status
 from .prompt import prepare_prompt
@@ -83,12 +83,34 @@ def resolve_model(
     cli_model: str | None,
     profile: ProfileConfig,
     env: Mapping[str, str] | None = None,
-) -> str:
+    *,
+    ui_mode: UiMode = "task",
+) -> str | None:
+    if ui_mode == "chat" and profile.type == "free":
+        return None
     environ = env if env is not None else os.environ
     for item in (cli_model, environ.get("GEMDELEGATE_MODEL"), profile.default_model):
         if item and item.strip():
             return item.strip()
+    if ui_mode == "chat":
+        return DEFAULT_PAID_CHAT_MODEL
     return DEFAULT_FREE_MODEL if profile.type == "free" else DEFAULT_FALLBACK_MODEL
+
+
+def resolve_thinking_level(
+    cli_thinking_level: ThinkingLevel | None,
+    profile: ProfileConfig,
+    cfg: Config,
+    *,
+    ui_mode: UiMode = "task",
+) -> ThinkingLevel | None:
+    if ui_mode != "chat" or profile.type != "paid":
+        return None
+    if cli_thinking_level is not None:
+        return cli_thinking_level
+    if profile.default_thinking_level is not None:
+        return profile.default_thinking_level
+    return cfg.limits.default_thinking_level
 
 
 def _utc_iso() -> str:
@@ -129,6 +151,7 @@ class _TurnContext:
     proxy_url: str
     active_tz: str
     model: str | None
+    thinking_level: ThinkingLevel | None
     timeout_s: float | None
     task_ttl_s: int
     use_headed: bool
@@ -276,6 +299,7 @@ def _run_turn(
                 proxy_url=ctx.proxy_url,
                 timezone=ctx.active_tz,
                 model=ctx.model,
+                thinking_level=ctx.thinking_level,
                 chat_url=turn_chat_url,
                 timeout_s=ctx.timeout_s if ctx.timeout_s is not None else float(ctx.cfg.limits.timeout_s),
                 poll_interval_ms=ctx.cfg.limits.poll_interval_ms,
@@ -385,6 +409,7 @@ def execute_ask(
     no_input: bool = False,
     profile_name: str | None = None,
     cli_model: str | None = None,
+    thinking_level: ThinkingLevel | None = None,
     chat_url: str | None = None,
     continue_session: bool = False,
     cli_proxy: str | None = None,
@@ -473,7 +498,6 @@ def execute_ask(
                 transport=geoip_transport,
             )
             use_headed = cfg.browser.headed_default if headed is None else headed
-            model = resolve_model(cli_model, acquired.profile)
 
             effective_chat_url = chat_url
             is_continuation = False
@@ -502,6 +526,11 @@ def execute_ask(
             if is_continuation and ui_mode is None and saved is not None and saved.ui_mode in ("task", "chat"):
                 effective_ui_mode = "chat" if saved.ui_mode == "chat" else "task"
 
+            model = resolve_model(cli_model, acquired.profile, ui_mode=effective_ui_mode)
+            effective_thinking_level = resolve_thinking_level(
+                thinking_level, acquired.profile, cfg, ui_mode=effective_ui_mode
+            )
+
             worker_skill = load_worker_skill(cfg.mcp.worker_skill_path) if use_mcp else ""
             effective_timeout = timeout_s if timeout_s is not None else float(cfg.limits.timeout_s)
             effective_ttl = resolve_task_ttl_s(cfg.mcp.task_ttl_s, effective_timeout, task_ttl_s)
@@ -523,6 +552,7 @@ def execute_ask(
                 proxy_url=proxy_url,
                 active_tz=tz_res.active_tz,
                 model=model,
+                thinking_level=effective_thinking_level,
                 timeout_s=timeout_s,
                 task_ttl_s=effective_ttl,
                 use_headed=use_headed,

@@ -23,6 +23,7 @@ PasswordStore = Literal["basic", "auto"]
 ApprovalMode = Literal["always_allow", "allow_once", "manual"]
 TypingMode = Literal["insert", "typed"]
 UiMode = Literal["task", "chat"]
+ThinkingLevel = Literal["low", "medium", "high"]
 
 _PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 
@@ -115,6 +116,7 @@ class LimitsConfig(pydantic.BaseModel):
     typing_mode: TypingMode = "insert"
     type_delay_ms: int = 45
     default_mode: UiMode = "task"
+    default_thinking_level: ThinkingLevel = "medium"
 
     @pydantic.field_validator("page_load_timeout_s")
     @classmethod
@@ -254,12 +256,15 @@ class SelectorsConfig(pydantic.BaseModel):
     approval_card: list[str] = []
     task_mode_button: list[str] = []
     chat_mode_button: list[str] = []
+    thinking_level_trigger: list[str] = []
+    thinking_level_option: list[str] = []
 
 
 class ProfileConfig(pydantic.BaseModel):
     model_config = {"extra": "forbid"}
     type: ProfileType
     default_model: str | None = None
+    default_thinking_level: ThinkingLevel | None = None
     proxy: str | None = None
     timezone: str | None = None
     expected_country: str | None = None

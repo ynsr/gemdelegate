@@ -58,7 +58,8 @@ def register_cli_help_catalog() -> None:
                 safety=("mutates-remote",),
                 key_flags=(
                     "--file/-f/--prompt-file, --repo/--repo-path, --profile/-p,"
-                    " --model/-m/--web-model, --mode, --chat-url, --continue, --task-ttl, --headed/--headless,"
+                    " --model/-m/--web-model, --mode, --thinking-level, --chat-url, --continue,"
+                    " --task-ttl, --headed/--headless,"
                     " --allow-dom-fallback, --approval-mode, --no-nudge, --acceptance,"
                     " --acceptance-retries, --acceptance-timeout, --stream, --strict-outcome,"
                     " --dump-dom, --output/-o, --json"

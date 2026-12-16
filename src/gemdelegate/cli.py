@@ -29,7 +29,7 @@ from .cli_profile import (
     profile_app,
 )
 from .cli_task import task_app
-from .config import ApprovalMode, Config, UiMode, load_config
+from .config import ApprovalMode, Config, ThinkingLevel, UiMode, load_config
 from .doctor import run_doctor
 from .dom_inspect import render_text
 from .errors import (
@@ -79,6 +79,12 @@ class ApprovalModeArg(StrEnum):
 class UiModeArg(StrEnum):
     task = "task"
     chat = "chat"
+
+
+class ThinkingLevelArg(StrEnum):
+    low = "low"
+    medium = "medium"
+    high = "high"
 
 
 app = typer.Typer(
@@ -189,6 +195,10 @@ def ask_cmd(
         UiModeArg | None,
         typer.Option("--mode", help="Gemini Web UI mode (task|chat)"),
     ] = None,
+    thinking_level: Annotated[
+        ThinkingLevelArg | None,
+        typer.Option("--thinking-level", help="Paid Chat thinking level (low|medium|high; default: medium)"),
+    ] = None,
     approval_mode: Annotated[
         ApprovalModeArg | None,
         typer.Option("--approval-mode", help="MCP approval card policy (always_allow|allow_once|manual)"),
@@ -270,6 +280,7 @@ def ask_cmd(
         headed=headed,
         allow_dom_fallback=allow_dom_fallback,
         ui_mode=cast(UiMode, mode.value) if mode is not None else None,
+        thinking_level=cast(ThinkingLevel, thinking_level.value) if thinking_level is not None else None,
         approval_mode=cast(ApprovalMode, approval_mode.value) if approval_mode is not None else None,
         no_nudge=no_nudge,
         acceptance=acceptance,

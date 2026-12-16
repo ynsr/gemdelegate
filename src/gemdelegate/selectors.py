@@ -21,6 +21,8 @@ class SelectorSet:
     approval_card: tuple[str, ...]
     task_mode_button: tuple[str, ...]
     chat_mode_button: tuple[str, ...]
+    thinking_level_trigger: tuple[str, ...]
+    thinking_level_option: tuple[str, ...]
 
 
 _DEFAULTS = SelectorSet(
@@ -105,6 +107,16 @@ _DEFAULTS = SelectorSet(
         'button[aria-label="Chat"]',
         'button[aria-label="Chat mode"]',
     ),
+    thinking_level_trigger=(
+        '[role="menuitem"]:has-text("Thinking level")',
+        'button:has-text("Thinking level")',
+    ),
+    thinking_level_option=(
+        '[role="menuitemradio"]',
+        '[role="menuitem"]',
+        "mat-option",
+        '[role="option"]',
+    ),
 )
 
 
@@ -124,4 +136,6 @@ def build_selectors(overrides: SelectorsConfig | None = None) -> SelectorSet:
         approval_card=(*overrides.approval_card, *_DEFAULTS.approval_card),
         task_mode_button=(*overrides.task_mode_button, *_DEFAULTS.task_mode_button),
         chat_mode_button=(*overrides.chat_mode_button, *_DEFAULTS.chat_mode_button),
+        thinking_level_trigger=(*overrides.thinking_level_trigger, *_DEFAULTS.thinking_level_trigger),
+        thinking_level_option=(*overrides.thinking_level_option, *_DEFAULTS.thinking_level_option),
     )
