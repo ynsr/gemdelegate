@@ -132,3 +132,36 @@ def test_cli_task_status_and_cancel(isolated_env: Path) -> None:
     assert res_cancel_missing.exit_code != 0
     assert isinstance(res_cancel_missing.exception, GemdelegateError)
     assert res_cancel_missing.exception.code == "INVALID_INPUT"
+
+
+def test_cli_task_status_displays_progress_and_fail_reason(isolated_env: Path) -> None:
+    from gemdelegate.task_queue import fail_task, report_task_progress
+
+    runner = CliRunner()
+    t_prog = enqueue_task("in progress", repo_path=None, workspace_roots={}, ttl_s=900, now=1000.0)
+    report_task_progress(
+        t_prog.task_id,
+        progress_percent=45,
+        status_summary="Running unit tests",
+        estimated_remaining_seconds=180,
+        now=1100.0,
+    )
+    res_prog = runner.invoke(app, ["task", "status", t_prog.task_id])
+    assert res_prog.exit_code == 0, res_prog.output
+    assert "45%" in res_prog.output
+    assert "Running" in res_prog.output
+
+    res_prog_json = runner.invoke(app, ["task", "status", t_prog.task_id, "--json"])
+    assert res_prog_json.exit_code == 0, res_prog_json.output
+    pdata = json.loads(res_prog_json.output)
+    assert pdata["progress"]["progress_percent"] == 45.0
+    assert pdata["progress"]["status_summary"] == "Running unit tests"
+    assert pdata["progress"]["estimated_remaining_seconds"] == 180
+
+    t_fail = enqueue_task("timed out", repo_path=None, workspace_roots={}, ttl_s=900, now=1000.0)
+    fail_task(t_fail.task_id, reason="inactivity timeout", now=2000.0)
+    res_fail = runner.invoke(app, ["task", "status", t_fail.task_id, "--json"])
+    assert res_fail.exit_code == 0, res_fail.output
+    fdata = json.loads(res_fail.output)
+    assert fdata["status"] == "failed"
+    assert fdata["fail_reason"] == "inactivity timeout"

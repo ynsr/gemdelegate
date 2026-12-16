@@ -58,7 +58,7 @@ def register_cli_help_catalog() -> None:
                 safety=("mutates-remote",),
                 key_flags=(
                     "--file/-f/--prompt-file, --repo/--repo-path, --profile/-p,"
-                    " --model/-m/--web-model, --chat-url, --continue, --task-ttl, --headed/--headless,"
+                    " --model/-m/--web-model, --mode, --chat-url, --continue, --task-ttl, --headed/--headless,"
                     " --allow-dom-fallback, --approval-mode, --no-nudge, --acceptance,"
                     " --acceptance-retries, --acceptance-timeout, --stream, --strict-outcome,"
                     " --dump-dom, --output/-o, --json"
@@ -118,10 +118,10 @@ def register_cli_help_catalog() -> None:
                 examples=("gemdelegate schema",),
             ),
             "mcp-stdio": HelpMeta(
-                summary="Run the 2-tool stdio MCP server for GemBridge Local MCP Hub.",
+                summary="Run the 2-tool stdio MCP server (report_task_progress, report_task_done) for GemBridge.",
                 panel="Core",
                 safety=("mutates-local",),
-                constraints="Stdio JSON-RPC 2.0 loop for GemBridge; logs to stderr only; 44 KB prompt cap.",
+                constraints="Stdio JSON-RPC 2.0 loop for GemBridge; logs to stderr only; 15m sliding task TTL.",
                 examples=("gmd mcp-stdio",),
             ),
             "setup": HelpMeta(
