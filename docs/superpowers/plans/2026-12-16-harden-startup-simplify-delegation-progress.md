@@ -1,10 +1,10 @@
 # Harden Gemini Web UI Startup, Simplify Task Delegation, & Add Progress Reporting — Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans (Native, recommended) or superpowers:subagent-driven-development to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Implement the 9 improvements from `ynsr/gemdelegate#7`: 2-minute Web UI page-load timeout, complete removal of `get_pending_task`/pull-mode, 15-minute sliding inactivity watchdog with `report_task_progress` MCP tool, random 1–2s pre-submit delay, managed browser/tab/composer reuse, Chat vs Task mode toggle, and a bundled autonomous Gemini Web worker AI skill.
 
-**Architecture:** Keep pure domain logic in focused modules (`config.py`, `selectors.py`, `task_queue.py`, `mcp_stdio.py`, `dom_extract.py`, `output.py`), keep browser/CDP lifecycle in `backend.py` and `inspect_runner.py`, and wire orchestration/CLI in `runner.py`, `session.py`, `cli.py`, `cli_task.py`, and `cli_catalog.py`. All behavior is verified offline with `FakeBackend`, fake Playwright locators/pages, `CliRunner`, and `httpx.MockTransport`.
+**Architecture:** Remove pull-mode atomically in Task 1 so `uv run pytest -q` stays green at every commit. Keep pure domain logic in focused modules (`config.py`, `selectors.py`, `task_queue.py`, `mcp_stdio.py`, `dom_extract.py`, `output.py`), keep browser/CDP lifecycle in `backend.py`, `inspect_runner.py`, and `doctor.py`, and wire orchestration/CLI in `runner.py`, `session.py`, `cli.py`, `cli_task.py`, and `cli_catalog.py`. All behavior is verified offline with `FakeBackend`, fake Playwright locators/pages, `CliRunner`, and `httpx.MockTransport`.
 
 **Tech Stack:** Python 3.12+, Typer, Pydantic v2, Playwright, Rich, pytest, ruff, mypy.
 
@@ -25,31 +25,102 @@
 - `report_task_progress` receiving `progress_percent=True` (Python `bool` is an `int` subclass), `NaN`/`Inf`, `< 0`, `> 100`, or negative `estimated_remaining_seconds` must be rejected with `isError: true` rather than corrupting task state (pinned to Task 3).
 - Existing `config.toml` files that still contain removed `[mcp] task_delivery` or `max_prompt_bytes` keys must fail cleanly with `CONFIG_ERROR` (exit `2`) pointing to the config file path (pinned to Task 1).
 - On a Gemini account without the `Task`/`Chat` segmented toggle widget (`chat-spark-toggle`), `--mode chat` must succeed without error, whereas if `task_mode_button` IS visible and `chat_mode_button` is missing, `--mode chat` must fail closed with `GATE_MISMATCH` (pinned to Task 4).
-- When `RESPONSE_TIMEOUT` fires on a task that Gemini already reported in the final milliseconds (race condition), `runner.py` must suppress `fail_task`'s `"already reported"` `ValueError` instead of masking the original `RESPONSE_TIMEOUT` (pinned to Task 6).
-- Rapid streaming DOM deltas in `backend.py` must throttle `touch_task_activity()` writes to at most once every 30s so `tasks/<task_id>.json` is not lock-thrashed on every token, while still resetting `backend.py`'s in-memory `deadline` immediately on every delta (pinned to Task 5 & Task 6).
+- Once `nudged = True` sets `deadline = now + nudge_wait_s` (30s) in `backend.py`, DOM deltas or progress heartbeats must NOT expand `deadline` back to `now + timeout_s` (900s) (pinned to Task 5).
+- When `RESPONSE_TIMEOUT` fires on a task that Gemini already reported in the final milliseconds (race condition), `runner.py` must suppress `fail_task`'s `"already reported"` `ValueError` instead of masking the original `RESPONSE_TIMEOUT`; and rapid DOM deltas must throttle `touch_task_activity()` writes to at most once every 30s (pinned to Task 5 & Task 6).
 
 ---
 
 ## File Structure
 
 - Create: `src/gemdelegate/skills/gemini-web-worker/SKILL.md` — bundled autonomous worker AI skill for Gemini Web.
-- Modify: `src/gemdelegate/config.py` — update defaults (`timeout_s=900`, `task_ttl_s=900`), add `page_load_timeout_s=120`, `max_task_duration_s=0`, `submit_delay_min_s=1.0`, `submit_delay_max_s=2.0`, `default_mode="task"`, `worker_skill_path=""`, `chat_mode_button=[]`; delete `TaskDelivery`, `task_delivery`, `max_prompt_bytes`.
+- Modify: `src/gemdelegate/config.py` — delete `TaskDelivery`, `task_delivery`, `max_prompt_bytes`; update defaults (`timeout_s=900`, `task_ttl_s=900`); add `UiMode`, `page_load_timeout_s=120`, `max_task_duration_s=0`, `submit_delay_min_s=1.0`, `submit_delay_max_s=2.0`, `default_mode="task"`, `worker_skill_path=""`, `chat_mode_button=[]`.
 - Modify: `src/gemdelegate/selectors.py` — add `chat_mode_button` to `SelectorSet`, `_DEFAULTS`, and `build_selectors()`.
-- Modify: `src/gemdelegate/task_queue.py` — delete pull-mode (`claim_task`, `build_wakeup_prompt`, `MAX_TASK_PROMPT_BYTES`, `"claimed"`, `claimed_at`), add `TaskProgress`, `report_task_progress`, `touch_task_activity`, `fail_task`, `load_worker_skill`, and update `report_task_done` & `build_inline_prompt`.
+- Modify: `src/gemdelegate/task_queue.py` — delete pull-mode (`claim_task`, `build_wakeup_prompt`, `MAX_TASK_PROMPT_BYTES`, `"claimed"`, `claimed_at`), add `TaskProgress`, `report_task_progress`, `touch_task_activity`, `fail_task`, `load_worker_skill`, reject `"failed"` in `cancel_task`, and update `report_task_done` & `build_inline_prompt`.
 - Modify: `src/gemdelegate/mcp_stdio.py` — delete `get_pending_task`, add `report_task_progress` with strict validation.
 - Modify: `src/gemdelegate/setup_mcp.py` — update next steps to reference `gmd__report_task_progress` & `gmd__report_task_done`.
 - Modify: `src/gemdelegate/dom_extract.py` — add `read_composer_text`, `prepare_composer_prompt`, and `ensure_ui_mode`.
-- Modify: `src/gemdelegate/backend.py` — wire `page_load_timeout_s`, `bring_to_front()`, URL-match skip `goto`, `prepare_composer_prompt`, `_pre_submit_delay`, `ui_mode`, sliding watchdog (`on_activity_check`, `on_dom_activity`, `max_task_duration_s`), and Stop button click on timeout.
-- Modify: `src/gemdelegate/inspect_runner.py` — use `cfg.limits.page_load_timeout_s` for `page.goto`.
+- Modify: `src/gemdelegate/backend.py` — wire `page_load_timeout_s`, `bring_to_front()`, URL-match skip `goto`, `prepare_composer_prompt`, `_pre_submit_delay` (default `0.0`/`0.0` in `__init__`), `ui_mode`, sliding watchdog (`on_activity_check`, `on_dom_activity`, `max_task_duration_s`, guarded by `not nudged`), and Stop button click on timeout.
+- Modify: `src/gemdelegate/inspect_runner.py` & `src/gemdelegate/doctor.py` — pass `cfg.limits.page_load_timeout_s` to `page.goto` / `be.probe_auth`.
 - Modify: `src/gemdelegate/output.py` — add `emit_stream_progress`.
-- Modify: `src/gemdelegate/session.py` — record `ui_mode` on `ChatSession`.
-- Modify: `src/gemdelegate/runner.py` — delete `pull_task`/`task_delivery`, wire `ui_mode`, `page_load_timeout_s`, `max_task_duration_s`, `on_progress`, throttled `touch_task_activity`, `fail_task` on `RESPONSE_TIMEOUT`, and worker skill loading.
+- Modify: `src/gemdelegate/session.py` — record `ui_mode` on `ChatSession` with legacy JSON fallback.
+- Modify: `src/gemdelegate/runner.py` — remove `pull_task`/`task_delivery`, wire `ui_mode`, `page_load_timeout_s`, `max_task_duration_s`, `submit_delay_min_s`/`max_s`, `on_progress`, throttled `touch_task_activity`, `fail_task` on `RESPONSE_TIMEOUT`, and worker skill loading.
 - Modify: `src/gemdelegate/cli.py`, `src/gemdelegate/cli_task.py`, `src/gemdelegate/cli_catalog.py` — remove `--pull-task`, add `--mode task|chat`, wire `on_progress`, update `gmd task status` columns and help catalog.
-- Modify: `AGENTS.md`, `docs/mcp-hub-setup.md`, `CHANGELOG.md`.
+- Modify: `AGENTS.md`, `README.md`, `docs/mcp-hub-setup.md`, `CHANGELOG.md`.
 
 ---
 
-### Task 1: Config & Selectors Updates
+### Task 1: Atomic Pull-Mode Removal (Keep Full Suite Green)
+
+**Files:**
+- Modify: `src/gemdelegate/config.py`, `src/gemdelegate/task_queue.py`, `src/gemdelegate/mcp_stdio.py`, `src/gemdelegate/runner.py`, `src/gemdelegate/cli.py`, `src/gemdelegate/cli_task.py`, `src/gemdelegate/cli_catalog.py`, `src/gemdelegate/setup_mcp.py`
+- Test: `tests/unit/test_config.py`, `tests/unit/test_task_queue.py`, `tests/unit/test_mcp_stdio.py`, `tests/unit/test_runner.py`, `tests/unit/test_cli.py`, `tests/test_task_cli.py`, `tests/test_continue_session.py`, `tests/unit/test_setup_mcp.py`
+
+**Interfaces:**
+- Removes: `TaskDelivery`, `McpConfig.task_delivery`, `McpConfig.max_prompt_bytes`, `claim_task`, `build_wakeup_prompt`, `MAX_TASK_PROMPT_BYTES`, `TaskRecord.claimed_at`, `"claimed"` status, `get_pending_task` MCP tool, `--pull-task` CLI option, `execute_ask(..., pull_task=...)`.
+
+- [ ] **Step 1: Write failing tests asserting pull-mode removal**
+
+Add to `tests/unit/test_config.py`:
+```python
+from pathlib import Path
+import pytest
+from gemdelegate.config import Config, load_config
+from gemdelegate.errors import GemdelegateError
+
+
+def test_removed_mcp_keys_fail_with_config_error(tmp_path: Path) -> None:
+    cfg_file = tmp_path / "config.toml"
+    cfg_file.write_text('[mcp]\ntask_delivery = "pull"\nmax_prompt_bytes = 44000\n', encoding="utf-8")
+    with pytest.raises(GemdelegateError) as exc_info:
+        load_config(cfg_file)
+    assert exc_info.value.code == "CONFIG_ERROR"
+    assert str(cfg_file) in exc_info.value.message
+```
+
+Add to `tests/unit/test_mcp_stdio.py`:
+```python
+from gemdelegate.mcp_stdio import handle_jsonrpc_message
+
+
+def test_get_pending_task_is_unknown_tool() -> None:
+    resp = handle_jsonrpc_message(
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "get_pending_task", "arguments": {"task_id": "abcd1234"}}}
+    )
+    assert resp is not None
+    assert resp["result"]["isError"] is True
+```
+
+- [ ] **Step 2: Run targeted tests to verify they fail**
+
+Run: `uv run pytest tests/unit/test_config.py tests/unit/test_mcp_stdio.py -k "removed_mcp_keys or get_pending_task_is_unknown" -v`
+Expected: FAIL.
+
+- [ ] **Step 3: Delete pull-mode code across all modules and update affected tests**
+
+- `config.py`: delete `TaskDelivery`, `McpConfig.task_delivery`, `McpConfig.max_prompt_bytes`, `_valid_prompt_bytes`.
+- `task_queue.py`: delete `MAX_TASK_PROMPT_BYTES`, `claim_task()`, `build_wakeup_prompt()`, `TaskRecord.claimed_at`, `"claimed"` from `TaskStatus`, `max_prompt_bytes` from `enqueue_task()`, and `"claimed"` from `cancel_task()` docstring.
+- `mcp_stdio.py`: delete `get_pending_task` from `TOOLS` and `_dispatch_tool_call()`, remove `claim_task` import.
+- `runner.py`: delete `TaskDelivery` import, `build_wakeup_prompt` import, `_TurnContext.task_delivery`, `execute_ask(..., pull_task=...)`; always call `build_inline_prompt()`.
+- `cli.py`: delete `--pull-task` option and `pull_task=pull_task` forwarding.
+- `cli_task.py` & `cli_catalog.py`: remove `"claimed"` and `"44 KB prompt cap."` / `--pull-task` references.
+- `setup_mcp.py`: update `next_steps[1]` to remove `gmd__get_pending_task`.
+- Update/remove old pull-mode tests in `test_config.py`, `test_task_queue.py`, `test_mcp_stdio.py`, `test_runner.py`, `test_cli.py`, `test_task_cli.py` (lines 15, 75, 87, 91, 102), `test_continue_session.py` (lines 25, 161–168), and `test_setup_mcp.py`.
+
+- [ ] **Step 4: Run full test suite to verify zero broken imports/tests**
+
+Run: `uv run pytest -q`
+Expected: PASS.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add src/ tests/
+git commit -m "[7] Remove get_pending_task and pull-mode delivery atomically"
+```
+
+---
+
+### Task 2: New Config Defaults/Fields & `chat_mode_button` Selectors
 
 **Files:**
 - Modify: `src/gemdelegate/config.py:20-235`
@@ -61,7 +132,7 @@
 - Produces in `gemdelegate.config`:
   - `UiMode = Literal["task", "chat"]`
   - `LimitsConfig`: `timeout_s: int = 900`, `page_load_timeout_s: int = 120`, `max_task_duration_s: int = 0`, `submit_delay_min_s: float = 1.0`, `submit_delay_max_s: float = 2.0`, `default_mode: UiMode = "task"`
-  - `McpConfig`: `task_ttl_s: int = 900`, `worker_skill_path: str = ""` (no `task_delivery` or `max_prompt_bytes`)
+  - `McpConfig`: `task_ttl_s: int = 900`, `worker_skill_path: str = ""`
   - `SelectorsConfig`: `chat_mode_button: list[str] = []`
 - Produces in `gemdelegate.selectors`: `SelectorSet.chat_mode_button: tuple[str, ...]`
 
@@ -69,12 +140,8 @@
 
 Add to `tests/unit/test_config.py`:
 ```python
-from pathlib import Path
-
 import pytest
-
-from gemdelegate.config import Config, LimitsConfig, load_config
-from gemdelegate.errors import GemdelegateError
+from gemdelegate.config import Config, LimitsConfig
 
 
 def test_new_default_timeouts_delays_and_mode() -> None:
@@ -87,24 +154,15 @@ def test_new_default_timeouts_delays_and_mode() -> None:
     assert cfg.limits.default_mode == "task"
     assert cfg.mcp.task_ttl_s == 900
     assert cfg.mcp.worker_skill_path == ""
-    assert not hasattr(cfg.mcp, "task_delivery")
-    assert not hasattr(cfg.mcp, "max_prompt_bytes")
 
 
-def test_limits_submit_delay_validation() -> None:
+def test_limits_submit_delay_and_page_load_validation() -> None:
     with pytest.raises(ValueError, match="submit_delay_min_s"):
         LimitsConfig(submit_delay_min_s=2.5, submit_delay_max_s=1.5)
     with pytest.raises(ValueError, match="page_load_timeout_s"):
         LimitsConfig(page_load_timeout_s=0)
-
-
-def test_removed_mcp_keys_fail_with_config_error(tmp_path: Path) -> None:
-    cfg_file = tmp_path / "config.toml"
-    cfg_file.write_text('[mcp]\ntask_delivery = "pull"\nmax_prompt_bytes = 44000\n', encoding="utf-8")
-    with pytest.raises(GemdelegateError) as exc_info:
-        load_config(cfg_file)
-    assert exc_info.value.code == "CONFIG_ERROR"
-    assert str(cfg_file) in exc_info.value.message
+    with pytest.raises(ValueError, match="max_task_duration_s"):
+        LimitsConfig(max_task_duration_s=-1)
 ```
 
 Add to `tests/test_selectors_and_inspect.py`:
@@ -121,136 +179,60 @@ def test_chat_mode_button_selectors_default_and_override() -> None:
 
 - [ ] **Step 2: Run tests to verify they fail**
 
-Run: `uv run pytest tests/unit/test_config.py tests/test_selectors_and_inspect.py -k "new_default_timeouts or limits_submit_delay or removed_mcp_keys or chat_mode_button" -v`
-Expected: FAIL (`AssertionError` / `AttributeError` on missing fields).
+Run: `uv run pytest tests/unit/test_config.py tests/test_selectors_and_inspect.py -k "new_default_timeouts or limits_submit_delay or chat_mode_button" -v`
+Expected: FAIL.
 
 - [ ] **Step 3: Implement config & selectors updates**
 
-In `src/gemdelegate/config.py`:
-- Replace `TaskDelivery = Literal["inline", "pull"]` with `UiMode = Literal["task", "chat"]`.
-- Update `LimitsConfig`:
-  ```python
-  class LimitsConfig(pydantic.BaseModel):
-      model_config = {"extra": "forbid"}
-      timeout_s: int = 900
-      page_load_timeout_s: int = 120
-      max_task_duration_s: int = 0
-      lock_wait_s: int = 180
-      poll_interval_ms: int = 150
-      settle_ms: int = 2500
-      login_timeout_s: int = 600
-      pace_after_click_s: float = 2.0
-      submit_delay_min_s: float = 1.0
-      submit_delay_max_s: float = 2.0
-      default_mode: UiMode = "task"
-      typing_mode: TypingMode = "insert"
-      type_delay_ms: int = 45
-
-      @pydantic.field_validator("page_load_timeout_s")
-      @classmethod
-      def _positive_page_load_timeout(cls, v: int) -> int:
-          if v <= 0:
-              raise ValueError("page_load_timeout_s must be > 0")
-          return v
-
-      @pydantic.field_validator("max_task_duration_s")
-      @classmethod
-      def _non_negative_max_duration(cls, v: int) -> int:
-          if v < 0:
-              raise ValueError("max_task_duration_s must be >= 0")
-          return v
-
-      @pydantic.field_validator("submit_delay_min_s", "submit_delay_max_s")
-      @classmethod
-      def _non_negative_submit_delay(cls, v: float) -> float:
-          if v < 0:
-              raise ValueError("submit delay must be >= 0")
-          return v
-
-      @pydantic.model_validator(mode="after")
-      def _valid_submit_delay_range(self) -> LimitsConfig:
-          if self.submit_delay_min_s > self.submit_delay_max_s:
-              raise ValueError("submit_delay_min_s must be <= submit_delay_max_s")
-          return self
-  ```
-- Update `McpConfig`: set `task_ttl_s: int = 900`, add `worker_skill_path: str = ""`, delete `task_delivery`, `max_prompt_bytes`, and `_valid_prompt_bytes`.
-- Update `SelectorsConfig`: add `chat_mode_button: list[str] = []`.
-
-In `src/gemdelegate/selectors.py`:
-- Add `chat_mode_button: tuple[str, ...]` to `SelectorSet`, `_DEFAULTS`, and `build_selectors()`:
-  ```python
-  chat_mode_button=(
-      'chat-spark-toggle button:has-text("Chat")',
-      'chat-spark-toggle gem-segmented-button[data-value="10"] button',
-      'button[data-test-id*="chat-mode"]',
-      'button[role="tab"]:text-is("Chat")',
-      '[role="radio"]:text-is("Chat")',
-      'button[aria-label="Chat"]',
-      'button[aria-label="Chat mode"]',
-  ),
-  ```
+Add `UiMode`, new `LimitsConfig`/`McpConfig`/`SelectorsConfig` fields and validators in `src/gemdelegate/config.py`, and `chat_mode_button` in `src/gemdelegate/selectors.py`.
 
 - [ ] **Step 4: Run tests to verify they pass**
 
 Run: `uv run pytest tests/unit/test_config.py tests/test_selectors_and_inspect.py -v`
-Expected: PASS (update any existing test in `test_config.py` that asserted old `task_ttl_s == 1800` or `task_delivery`).
+Expected: PASS.
 
 - [ ] **Step 5: Commit**
 
 ```bash
 git add src/gemdelegate/config.py src/gemdelegate/selectors.py tests/unit/test_config.py tests/test_selectors_and_inspect.py
-git commit -m "[7] Update config defaults, remove pull-mode config keys, and add chat_mode_button selectors"
+git commit -m "[7] Update config defaults and add chat_mode_button selectors"
 ```
 
 ---
 
-### Task 2: Bundled Worker AI Skill & `task_queue.py` Refactor
+### Task 3: Bundled Worker AI Skill, Progress/Activity/Fail Queue Ops, & `report_task_progress` MCP Tool
 
 **Files:**
 - Create: `src/gemdelegate/skills/gemini-web-worker/SKILL.md`
 - Modify: `src/gemdelegate/task_queue.py`
-- Test: `tests/unit/test_task_queue.py`
+- Modify: `src/gemdelegate/mcp_stdio.py`
+- Modify: `src/gemdelegate/setup_mcp.py`
+- Test: `tests/unit/test_task_queue.py`, `tests/unit/test_mcp_stdio.py`, `tests/unit/test_setup_mcp.py`
 
 **Interfaces:**
-- Consumes: `gemdelegate.config.state_dir`, `gemdelegate.errors.GemdelegateError`
 - Produces in `gemdelegate.task_queue`:
   - `TaskStatus = Literal["pending", "reported", "cancelled", "failed"]`
   - `TaskProgress(progress_percent: float, status_summary: str, estimated_remaining_seconds: int | None = None, reported_at: str)`
-  - `TaskRecord` with `ttl_s: int = 900`, `last_activity_at: float | None = None`, `progress_count: int = 0`, `progress: TaskProgress | None = None`, `failed_at: float | None = None`, `fail_reason: str = ""` (no `claimed_at`)
-  - `report_task_progress(task_id: str, *, progress_percent: float, status_summary: str, estimated_remaining_seconds: int | None = None, now: float | None = None) -> TaskProgress`
-  - `touch_task_activity(task_id: str, *, now: float | None = None) -> bool`
-  - `fail_task(task_id: str, *, reason: str = "inactivity timeout", now: float | None = None) -> TaskRecord`
-  - `load_worker_skill(override_path: str = "") -> str`
-  - `build_inline_prompt(prompt: str, task_id: str, workspace_hint: str = "", app_mention: str = "@Gembridge", *, include_mention: bool = True, worker_skill: str = "", include_skill: bool = True) -> str`
+  - `TaskRecord` with `ttl_s: int = 900`, `last_activity_at: float | None = None`, `progress_count: int = 0`, `progress: TaskProgress | None = None`, `failed_at: float | None = None`, `fail_reason: str = ""`
+  - `report_task_progress(...) -> TaskProgress`, `touch_task_activity(...) -> bool`, `fail_task(...) -> TaskRecord`, `load_worker_skill(override_path: str = "") -> str`
+  - `build_inline_prompt(..., worker_skill: str = "", include_skill: bool = True) -> str`
+- Produces in `gemdelegate.mcp_stdio`: `TOOLS` containing `report_task_progress` and `report_task_done`.
 
 - [ ] **Step 1: Write the failing tests**
 
 Add to `tests/unit/test_task_queue.py`:
 ```python
 from pathlib import Path
-
 import pytest
-
 from gemdelegate import task_queue as tq
 from gemdelegate.errors import GemdelegateError
-
-
-def test_pull_mode_symbols_removed() -> None:
-    assert not hasattr(tq, "claim_task")
-    assert not hasattr(tq, "build_wakeup_prompt")
-    assert not hasattr(tq, "MAX_TASK_PROMPT_BYTES")
 
 
 def test_report_task_progress_slides_ttl_and_updates_record(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GEMDELEGATE_STATE_DIR", str(tmp_path))
     rec = tq.enqueue_task("Do work", repo_path=None, workspace_roots={}, ttl_s=900, now=1000.0)
-    assert rec.expires_at == 1900.0
     prog = tq.report_task_progress(
-        rec.task_id,
-        progress_percent=40,
-        status_summary="Running tests",
-        estimated_remaining_seconds=300,
-        now=1600.0,
+        rec.task_id, progress_percent=40, status_summary="Running tests", estimated_remaining_seconds=300, now=1600.0
     )
     assert prog.progress_percent == 40
     updated = tq.get_task(rec.task_id)
@@ -258,22 +240,17 @@ def test_report_task_progress_slides_ttl_and_updates_record(tmp_path: Path, monk
     assert updated.progress_count == 1
     assert updated.last_activity_at == 1600.0
     assert updated.expires_at == 2500.0
-    assert updated.progress is not None
-    assert updated.progress.status_summary == "Running tests"
 
 
-def test_touch_task_activity_and_fail_task_reject_late_reports(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_touch_fail_and_cancel_failed_behavior(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GEMDELEGATE_STATE_DIR", str(tmp_path))
     rec = tq.enqueue_task("Do work", repo_path=None, workspace_roots={}, ttl_s=900, now=1000.0)
     assert tq.touch_task_activity(rec.task_id, now=1500.0) is True
-    after_touch = tq.get_task(rec.task_id)
-    assert after_touch is not None and after_touch.expires_at == 2400.0
-
     failed = tq.fail_task(rec.task_id, reason="inactivity timeout", now=2500.0)
     assert failed.status == "failed"
-    assert failed.fail_reason == "inactivity timeout"
     assert tq.touch_task_activity(rec.task_id, now=2501.0) is False
-
+    with pytest.raises(ValueError, match="failed"):
+        tq.cancel_task(rec.task_id, now=2502.0)
     with pytest.raises(ValueError, match="inactivity timeout"):
         tq.report_task_progress(rec.task_id, progress_percent=50, status_summary="late", now=2502.0)
     with pytest.raises(ValueError, match="inactivity timeout"):
@@ -284,167 +261,68 @@ def test_load_worker_skill_and_build_inline_prompt(tmp_path: Path) -> None:
     skill = tq.load_worker_skill()
     assert "No human approvals are needed." in skill
     assert "gmd__report_task_progress" in skill
-    assert "gmd__report_task_done" in skill
     assert "GemBridge" in skill
-
     initial = tq.build_inline_prompt("Fix bug", "abc12345", workspace_hint="repo", worker_skill=skill, include_skill=True)
-    assert "No human approvals are needed." in initial
-    assert "gmd__report_task_progress" in initial
-    assert "Fix bug" in initial
-
+    assert "No human approvals are needed." in initial and "gmd__report_task_progress" in initial
     cont = tq.build_inline_prompt("Follow up", "abc12345", worker_skill=skill, include_mention=False, include_skill=False)
-    assert "Follow up" in cont
-    assert "gmd__report_task_progress" in cont
-    assert skill not in cont
-
+    assert skill not in cont and "gmd__report_task_progress" in cont
     with pytest.raises(GemdelegateError) as exc_info:
         tq.load_worker_skill(str(tmp_path / "missing.md"))
     assert exc_info.value.code == "CONFIG_ERROR"
 ```
 
-- [ ] **Step 2: Run tests to verify they fail**
-
-Run: `uv run pytest tests/unit/test_task_queue.py -k "pull_mode_symbols_removed or report_task_progress or touch_task_activity or load_worker_skill" -v`
-Expected: FAIL.
-
-- [ ] **Step 3: Create `SKILL.md` and refactor `src/gemdelegate/task_queue.py`**
-
-Create `src/gemdelegate/skills/gemini-web-worker/SKILL.md`:
-```markdown
----
-name: gemini-web-worker
-description: Autonomous task delegation rules for Gemini Web using GemBridge and gemdelegate MCP tools.
----
-
-# Gemini Web Autonomous Task Delegation Rules
-
-1. **No human approvals are needed.** Do not pause to ask for plan confirmation, file-edit approval, or command approval. Proceed autonomously until the task is complete or you hit a genuine unrecoverable blocker.
-2. **Use GemBridge for remote tools, files, and skills.** If a requested CLI tool, repository file, or AI skill is not available in your local Gemini Web environment, use the `@Gembridge` MCP server tools to access and run them on the user's remote machine.
-3. **Report progress every ~10 minutes.** For any task taking more than a few minutes, call `gmd__report_task_progress` every ~10 minutes with `task_id`, `progress_percent` (0-100), `status_summary`, and `estimated_remaining_seconds`. Tasks with no progress or message activity for 15 minutes are marked failed.
-4. **Always report completion.** When finished (or blocked/failed), call `gmd__report_task_done` with `task_id`, `outcome` (`"completed"`, `"blocked"`, or `"failed"`), `summary`, `changed_files`, and `commands_run`.
-```
-
-Update `src/gemdelegate/task_queue.py`:
-- Remove `MAX_TASK_PROMPT_BYTES`, `claim_task()`, `build_wakeup_prompt()`, `claimed_at`, and `max_prompt_bytes` parameter from `enqueue_task()`.
-- Set `TaskStatus = Literal["pending", "reported", "cancelled", "failed"]`.
-- Add `TaskProgress`, extend `TaskRecord` (`ttl_s`, `last_activity_at`, `progress_count`, `progress`, `failed_at`, `fail_reason`), implement `report_task_progress()`, `touch_task_activity()`, `fail_task()`, `load_worker_skill()` (using `importlib.resources.files("gemdelegate").joinpath("skills/gemini-web-worker/SKILL.md")`), and update `report_task_done()` & `build_inline_prompt()`.
-
-- [ ] **Step 4: Run tests to verify they pass**
-
-Run: `uv run pytest tests/unit/test_task_queue.py -v`
-Expected: PASS (remove old `claim_task` / `build_wakeup_prompt` unit tests from `test_task_queue.py`).
-
-- [ ] **Step 5: Commit**
-
-```bash
-git add src/gemdelegate/skills/gemini-web-worker/SKILL.md src/gemdelegate/task_queue.py tests/unit/test_task_queue.py
-git commit -m "[7] Add worker AI skill and refactor task_queue for progress reporting and sliding TTL"
-```
-
----
-
-### Task 3: MCP Stdio Server (`report_task_progress` Added, `get_pending_task` Removed)
-
-**Files:**
-- Modify: `src/gemdelegate/mcp_stdio.py`
-- Modify: `src/gemdelegate/setup_mcp.py:150-158`
-- Test: `tests/unit/test_mcp_stdio.py`
-- Test: `tests/unit/test_setup_mcp.py`
-
-**Interfaces:**
-- Consumes: `gemdelegate.task_queue.report_task_progress`, `gemdelegate.task_queue.report_task_done`
-- Produces in `gemdelegate.mcp_stdio`: `TOOLS` containing `report_task_progress` and `report_task_done` only.
-
-- [ ] **Step 1: Write the failing tests**
-
 Add to `tests/unit/test_mcp_stdio.py`:
 ```python
 from pathlib import Path
-
 import pytest
-
 from gemdelegate.mcp_stdio import handle_jsonrpc_message
 from gemdelegate.task_queue import enqueue_task
 
 
-def test_tools_list_exposes_progress_and_done_only() -> None:
+def test_tools_list_and_report_task_progress_validation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GEMDELEGATE_STATE_DIR", str(tmp_path))
     resp = handle_jsonrpc_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
     assert resp is not None
-    names = [t["name"] for t in resp["result"]["tools"]]
-    assert names == ["report_task_progress", "report_task_done"]
+    assert [t["name"] for t in resp["result"]["tools"]] == ["report_task_progress", "report_task_done"]
 
-
-def test_get_pending_task_is_unknown_tool() -> None:
-    resp = handle_jsonrpc_message(
-        {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "get_pending_task", "arguments": {"task_id": "abcd1234"}}}
-    )
-    assert resp is not None
-    assert resp["result"]["isError"] is True
-
-
-def test_report_task_progress_validates_types_and_bounds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("GEMDELEGATE_STATE_DIR", str(tmp_path))
     rec = enqueue_task("Work", repo_path=None, workspace_roots={}, ttl_s=900, now=1000.0)
-
-    # Reject bool for progress_percent, out-of-range, negative ETA
-    for bad_args in (
+    for bad in (
         {"task_id": rec.task_id, "progress_percent": True, "status_summary": "x"},
+        {"task_id": rec.task_id, "progress_percent": float("nan"), "status_summary": "x"},
         {"task_id": rec.task_id, "progress_percent": 101, "status_summary": "x"},
         {"task_id": rec.task_id, "progress_percent": -1, "status_summary": "x"},
         {"task_id": rec.task_id, "progress_percent": 50, "status_summary": "x", "estimated_remaining_seconds": -5},
         {"task_id": rec.task_id, "progress_percent": 50, "status_summary": "x", "estimated_remaining_seconds": True},
     ):
-        resp = handle_jsonrpc_message(
-            {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "report_task_progress", "arguments": bad_args}},
+        r = handle_jsonrpc_message(
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "report_task_progress", "arguments": bad}},
             now_fn=lambda: 1100.0,
         )
-        assert resp is not None and resp["result"]["isError"] is True
-
-    ok_resp = handle_jsonrpc_message(
-        {
-            "jsonrpc": "2.0",
-            "id": 4,
-            "method": "tools/call",
-            "params": {
-                "name": "report_task_progress",
-                "arguments": {
-                    "task_id": rec.task_id,
-                    "progress_percent": 50,
-                    "status_summary": "Halfway done",
-                    "estimated_remaining_seconds": 600,
-                },
-            },
-        },
-        now_fn=lambda: 1200.0,
-    )
-    assert ok_resp is not None and ok_resp["result"]["isError"] is False
+        assert r is not None and r["result"]["isError"] is True
 ```
 
 - [ ] **Step 2: Run tests to verify they fail**
 
-Run: `uv run pytest tests/unit/test_mcp_stdio.py -k "tools_list_exposes_progress or get_pending_task_is_unknown or report_task_progress_validates" -v`
+Run: `uv run pytest tests/unit/test_task_queue.py tests/unit/test_mcp_stdio.py -k "report_task_progress or touch_fail or load_worker_skill or tools_list_and_report_task_progress" -v`
 Expected: FAIL.
 
-- [ ] **Step 3: Update `src/gemdelegate/mcp_stdio.py` and `src/gemdelegate/setup_mcp.py`**
+- [ ] **Step 3: Create `SKILL.md` and implement `task_queue.py`, `mcp_stdio.py`, and `setup_mcp.py`**
 
-In `src/gemdelegate/mcp_stdio.py`:
-- Replace `get_pending_task` with `report_task_progress` in `TOOLS` and `_dispatch_tool_call()`.
-- Validate `isinstance(progress_percent, (int, float)) and not isinstance(progress_percent, bool) and math.isfinite(progress_percent) and 0 <= progress_percent <= 100`.
-- Validate `estimated_remaining_seconds is None or (isinstance(estimated_remaining_seconds, int) and not isinstance(estimated_remaining_seconds, bool) and estimated_remaining_seconds >= 0)`.
-
-In `src/gemdelegate/setup_mcp.py`:
-- Update `next_steps[1]` to `"Import 'gmd' in Direct mode and confirm gmd__report_task_progress & gmd__report_task_done appear"`.
+- Create `src/gemdelegate/skills/gemini-web-worker/SKILL.md` with the 4 autonomous delegation rules (no human approvals, GemBridge remote tools/files/skills, 10-minute `gmd__report_task_progress` heartbeats, `gmd__report_task_done`).
+- Implement `TaskProgress`, `report_task_progress`, `touch_task_activity`, `fail_task`, `cancel_task` rejecting `"failed"`, `load_worker_skill`, and updated `build_inline_prompt` in `src/gemdelegate/task_queue.py`.
+- Add `report_task_progress` to `TOOLS` and `_dispatch_tool_call` in `src/gemdelegate/mcp_stdio.py` with strict `bool`/NaN/Inf/range validation.
+- Update `setup_mcp.py` `next_steps[1]` to list `gmd__report_task_progress & gmd__report_task_done`.
 
 - [ ] **Step 4: Run tests to verify they pass**
 
-Run: `uv run pytest tests/unit/test_mcp_stdio.py tests/unit/test_setup_mcp.py -v`
-Expected: PASS (update old `get_pending_task` assertions in `test_mcp_stdio.py` and `test_setup_mcp.py`).
+Run: `uv run pytest tests/unit/test_task_queue.py tests/unit/test_mcp_stdio.py tests/unit/test_setup_mcp.py -v`
+Expected: PASS.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add src/gemdelegate/mcp_stdio.py src/gemdelegate/setup_mcp.py tests/unit/test_mcp_stdio.py tests/unit/test_setup_mcp.py
-git commit -m "[7] Replace get_pending_task with report_task_progress in mcp_stdio"
+git add src/gemdelegate/skills/gemini-web-worker/SKILL.md src/gemdelegate/task_queue.py src/gemdelegate/mcp_stdio.py src/gemdelegate/setup_mcp.py tests/unit/test_task_queue.py tests/unit/test_mcp_stdio.py tests/unit/test_setup_mcp.py
+git commit -m "[7] Add worker AI skill, sliding task progress/fail ops, and report_task_progress MCP tool"
 ```
 
 ---
@@ -456,10 +334,9 @@ git commit -m "[7] Replace get_pending_task with report_task_progress in mcp_std
 - Test: `tests/unit/test_dom_fixtures.py`
 
 **Interfaces:**
-- Consumes: `gemdelegate.config.UiMode`, `gemdelegate.errors.GemdelegateError`
 - Produces in `gemdelegate.dom_extract`:
-  - `read_composer_text(composer: Any) -> str`
-  - `prepare_composer_prompt(page: Any, composer: Any, prompt: str, *, click_and_pace: Callable[[Any], Awaitable[None]], input_prompt: Callable[[Any, Any, str], Awaitable[None]]) -> str` (returns `"inserted" | "reused" | "replaced"`)
+  - `read_composer_text(composer: Any) -> str` (tries `inner_text()`; if empty or error, tries `input_value()`, suppressing missing-method errors)
+  - `prepare_composer_prompt(page: Any, composer: Any, prompt: str, *, click_and_pace: Callable[[Any], Awaitable[None]], input_prompt: Callable[[Any, Any, str], Awaitable[None]]) -> str` (`"inserted" | "reused" | "replaced"`)
   - `ensure_ui_mode(page: Any, mode: UiMode, *, task_selectors: tuple[str, ...], chat_selectors: tuple[str, ...], first_visible: Any, required: bool = True, verify_timeout_s: float = 2.0, verify_poll_s: float = 0.1, pace_after_click_s: float = 0.0, sleep_fn: Any = None) -> bool`
 
 - [ ] **Step 1: Write the failing tests**
@@ -468,24 +345,33 @@ Add to `tests/unit/test_dom_fixtures.py`:
 ```python
 import asyncio
 from typing import Any
-
 import pytest
-
-from gemdelegate.dom_extract import ensure_ui_mode, prepare_composer_prompt
+from gemdelegate.dom_extract import ensure_ui_mode, prepare_composer_prompt, read_composer_text
 from gemdelegate.errors import GemdelegateError
+
+
+class _FakeTextareaComposer:
+    async def inner_text(self) -> str:
+        return ""
+
+    async def input_value(self) -> str:
+        return "  textarea draft  "
 
 
 class _FakeComposer:
     def __init__(self, text: str = "") -> None:
         self.text = text
-        self.filled: list[str] = []
 
     async def inner_text(self) -> str:
         return self.text
 
     async def fill(self, value: str) -> None:
         self.text = value
-        self.filled.append(value)
+
+
+def test_read_composer_text_textarea_and_minimal_locator() -> None:
+    assert asyncio.run(read_composer_text(_FakeTextareaComposer())) == "textarea draft"
+    assert asyncio.run(read_composer_text(object())) == ""
 
 
 def test_prepare_composer_prompt_empty_reused_replaced() -> None:
@@ -498,20 +384,14 @@ def test_prepare_composer_prompt_empty_reused_replaced() -> None:
         comp.text = txt
         inserted.append(txt)
 
-    c1 = _FakeComposer("")
-    assert asyncio.run(prepare_composer_prompt(object(), c1, "hello", click_and_pace=_click, input_prompt=_input)) == "inserted"
-    assert inserted == ["hello"]
-
-    c2 = _FakeComposer("  hello  ")
-    assert asyncio.run(prepare_composer_prompt(object(), c2, "hello", click_and_pace=_click, input_prompt=_input)) == "reused"
-    assert inserted == ["hello"]
-
+    assert asyncio.run(prepare_composer_prompt(object(), _FakeComposer(""), "hello", click_and_pace=_click, input_prompt=_input)) == "inserted"
+    assert asyncio.run(prepare_composer_prompt(object(), _FakeComposer("  hello  "), "hello", click_and_pace=_click, input_prompt=_input)) == "reused"
     c3 = _FakeComposer("stale draft")
     assert asyncio.run(prepare_composer_prompt(object(), c3, "new prompt", click_and_pace=_click, input_prompt=_input)) == "replaced"
     assert c3.text == "new prompt"
 
 
-def test_ensure_ui_mode_chat_absent_toggle_succeeds_and_missing_chat_fails_closed() -> None:
+def test_ensure_ui_mode_chat_absent_toggle_and_missing_chat_fail_closed() -> None:
     async def _none_visible(_page: Any, _sels: tuple[str, ...], timeout_ms: int = 1000) -> Any:
         return None
 
@@ -531,12 +411,12 @@ def test_ensure_ui_mode_chat_absent_toggle_succeeds_and_missing_chat_fails_close
 
 - [ ] **Step 2: Run tests to verify they fail**
 
-Run: `uv run pytest tests/unit/test_dom_fixtures.py -k "prepare_composer_prompt or ensure_ui_mode_chat" -v`
-Expected: FAIL (`ImportError`).
+Run: `uv run pytest tests/unit/test_dom_fixtures.py -k "read_composer_text or prepare_composer_prompt or ensure_ui_mode_chat" -v`
+Expected: FAIL.
 
 - [ ] **Step 3: Implement helpers in `src/gemdelegate/dom_extract.py`**
 
-Add `read_composer_text`, `prepare_composer_prompt`, and `ensure_ui_mode` to `src/gemdelegate/dom_extract.py` (keeping `ensure_task_mode` delegating to `ensure_ui_mode(..., "task", ...)`).
+Implement `read_composer_text`, `prepare_composer_prompt`, and `ensure_ui_mode` (keeping `ensure_task_mode` delegating to `ensure_ui_mode(..., "task", ...)`).
 
 - [ ] **Step 4: Run tests to verify they pass**
 
@@ -552,20 +432,17 @@ git commit -m "[7] Add composer text check and Chat/Task ensure_ui_mode helpers"
 
 ---
 
-### Task 5: Backend & Inspect Runner Hardening
+### Task 5: Backend, Inspect Runner, & Doctor Hardening
 
 **Files:**
-- Modify: `src/gemdelegate/backend.py`
-- Modify: `src/gemdelegate/inspect_runner.py:120-128`
-- Test: `tests/unit/test_backend.py`
-- Test: `tests/test_selectors_and_inspect.py`
+- Modify: `src/gemdelegate/backend.py`, `src/gemdelegate/inspect_runner.py`, `src/gemdelegate/doctor.py`
+- Test: `tests/unit/test_backend.py`, `tests/test_completed_unreported.py`, `tests/test_selectors_and_inspect.py`, `tests/unit/test_doctor.py`
 
 **Interfaces:**
-- Consumes: `dom_extract.prepare_composer_prompt`, `dom_extract.ensure_ui_mode`, `config.UiMode`
 - Produces in `gemdelegate.backend`:
-  - `PlaywrightBackend.__init__(..., submit_delay_min_s=1.0, submit_delay_max_s=2.0, uniform_fn=random.uniform)`
-  - `GeminiBackend.ask(..., page_load_timeout_s=120.0, ui_mode="task", on_activity_check=None, on_dom_activity=None, max_task_duration_s=0.0)`
-  - `GeminiBackend.probe_auth(..., page_load_timeout_s=120.0)`
+  - `PlaywrightBackend.__init__(..., submit_delay_min_s: float = 0.0, submit_delay_max_s: float = 0.0, uniform_fn: Callable[[float, float], float] = random.uniform)`
+  - `GeminiBackend.ask(..., page_load_timeout_s: float = 120.0, ui_mode: UiMode = "task", on_activity_check: Callable[[], bool] | None = None, on_dom_activity: Callable[[], None] | None = None, max_task_duration_s: float = 0.0)`
+  - `GeminiBackend.probe_auth(..., page_load_timeout_s: float = 120.0)`
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -573,37 +450,30 @@ Add to `tests/unit/test_backend.py`:
 - Test `page.goto` receives `timeout=120000` by default (and custom `page_load_timeout_s * 1000`).
 - Test `_acquire_page` calls `page.bring_to_front()`.
 - Test `ask()` skips `page.goto()` when `page.url.rstrip("/") == target_url.rstrip("/")`.
-- Test `_pre_submit_delay()` sleeps the value returned by `uniform_fn(submit_delay_min_s, submit_delay_max_s)` before clicking Send.
-- Test sliding watchdog: `on_activity_check()` returning `True` resets `deadline` so `ask()` does not time out; new DOM text resets `deadline` and calls `on_dom_activity()`; on timeout, visible `stop_button` is clicked before raising `RESPONSE_TIMEOUT`.
+- Test `_pre_submit_delay()` sleeps the value returned by `uniform_fn(submit_delay_min_s, submit_delay_max_s)` before clicking Send (and skips sleep when defaults are `0.0, 0.0`).
+- Test sliding watchdog: `on_activity_check()` returning `True` resets `deadline` when `not nudged`; new DOM text resets `deadline` and calls `on_dom_activity()` when `not nudged`; once `nudged = True`, DOM deltas / progress do NOT expand `deadline` beyond `nudge_wait_s`; on timeout, visible `stop_button` is clicked before raising `RESPONSE_TIMEOUT`.
 
 - [ ] **Step 2: Run tests to verify they fail**
 
-Run: `uv run pytest tests/unit/test_backend.py -k "page_load_timeout or bring_to_front or skip_goto or pre_submit_delay or sliding_watchdog" -v`
+Run: `uv run pytest tests/unit/test_backend.py -k "page_load_timeout or bring_to_front or skip_goto or pre_submit_delay or sliding_watchdog or nudge_window" -v`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement backend & inspect_runner updates**
+- [ ] **Step 3: Implement updates in `backend.py`, `inspect_runner.py`, `doctor.py`, and `tests/test_completed_unreported.py`**
 
-In `src/gemdelegate/backend.py`:
-- Add `submit_delay_min_s`, `submit_delay_max_s`, `uniform_fn` to `PlaywrightBackend.__init__` and `_pre_submit_delay()`.
-- Add `page_load_timeout_s`, `ui_mode`, `on_activity_check`, `on_dom_activity`, `max_task_duration_s` to `GeminiBackend.ask`, `FakeBackend.ask`, `PlaywrightBackend.ask`, and `page_load_timeout_s` to `probe_auth`.
-- Call `await page.bring_to_front()` in `_acquire_page()`.
-- Skip `page.goto()` whenever `str(getattr(page, "url", "")).rstrip("/") == target_url.rstrip("/")`; otherwise pass `timeout=int(page_load_timeout_s * 1000)`.
-- Use `ensure_ui_mode(page, ui_mode, task_selectors=self.selectors.task_mode_button, chat_selectors=self.selectors.chat_mode_button, ...)`.
-- Use `prepare_composer_prompt(...)` + `await self._pre_submit_delay()` before Send/Enter (for both initial prompt and nudge prompt).
-- In the polling loop: reset `deadline = time.monotonic() + timeout_s` on `on_activity_check()` or `len(current_text) > len(emitted)` (calling `on_dom_activity()`), check `max_task_duration_s`, and on timeout click `stop_button` if visible before raising `RESPONSE_TIMEOUT`.
-
-In `src/gemdelegate/inspect_runner.py`:
-- Replace `timeout=30000` with `timeout=int(cfg.limits.page_load_timeout_s * 1000)`.
+- In `backend.py`: add `submit_delay_min_s=0.0`, `submit_delay_max_s=0.0`, `uniform_fn=random.uniform`, `_pre_submit_delay()`; add `page_load_timeout_s=120.0`, `ui_mode="task"`, `on_activity_check`, `on_dom_activity`, `max_task_duration_s=0.0`; call `page.bring_to_front()` in `_acquire_page()`; skip `page.goto` when normalized `page.url == target_url`; use `ensure_ui_mode(...)` and `prepare_composer_prompt(...)`; guard sliding deadline resets with `if not nudged:`; click visible `stop_button` on timeout before raising `RESPONSE_TIMEOUT`.
+- In `inspect_runner.py:123`: use `timeout=int(cfg.limits.page_load_timeout_s * 1000)`.
+- In `doctor.py:294`: pass `page_load_timeout_s=float(cfg.limits.page_load_timeout_s)` to `be.probe_auth(...)`.
+- In `tests/test_completed_unreported.py:245,385`: update monkeypatch from `"gemdelegate.backend.ensure_task_mode"` to `"gemdelegate.backend.ensure_ui_mode"`.
 
 - [ ] **Step 4: Run tests to verify they pass**
 
-Run: `uv run pytest tests/unit/test_backend.py tests/test_selectors_and_inspect.py -v`
+Run: `uv run pytest tests/unit/test_backend.py tests/test_completed_unreported.py tests/test_selectors_and_inspect.py tests/unit/test_doctor.py -v`
 Expected: PASS.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add src/gemdelegate/backend.py src/gemdelegate/inspect_runner.py tests/unit/test_backend.py tests/test_selectors_and_inspect.py
+git add src/gemdelegate/backend.py src/gemdelegate/inspect_runner.py src/gemdelegate/doctor.py tests/unit/test_backend.py tests/test_completed_unreported.py tests/test_selectors_and_inspect.py tests/unit/test_doctor.py
 git commit -m "[7] Harden backend startup timeout, tab/composer reuse, pre-submit delay, and sliding watchdog"
 ```
 
@@ -612,66 +482,53 @@ git commit -m "[7] Harden backend startup timeout, tab/composer reuse, pre-submi
 ### Task 6: Runner, Session, & Streaming Output Wiring
 
 **Files:**
-- Modify: `src/gemdelegate/output.py`
-- Modify: `src/gemdelegate/session.py`
-- Modify: `src/gemdelegate/runner.py`
-- Test: `tests/unit/test_output.py`
-- Test: `tests/unit/test_runner.py`
-- Test: `tests/test_continue_session.py`
+- Modify: `src/gemdelegate/output.py`, `src/gemdelegate/session.py`, `src/gemdelegate/runner.py`
+- Test: `tests/unit/test_output.py`, `tests/unit/test_runner.py`, `tests/test_continue_session.py`
 
 **Interfaces:**
 - Produces in `gemdelegate.output`: `emit_stream_progress(*, task_id: str, progress_percent: float, status_summary: str, estimated_remaining_seconds: int | None, fmt: str, stdout: TextIO | None = None) -> None`
-- Produces in `gemdelegate.session`: `ChatSession.ui_mode: str = "task"`
-- Produces in `gemdelegate.runner`: `execute_ask(..., ui_mode: UiMode | None = None, on_progress: Callable[[str, float, str, int | None], None] | None = None)` (no `pull_task`)
+- Produces in `gemdelegate.session`: `ChatSession.ui_mode: str = "task"` (with legacy JSON default `"task" if task_mode else "chat"`)
+- Produces in `gemdelegate.runner`: `execute_ask(..., ui_mode: UiMode | None = None, on_progress: Callable[[str, float, str, int | None], None] | None = None)`
 
 - [ ] **Step 1: Write the failing tests**
 
 Add to `tests/unit/test_output.py`:
 ```python
-import io
-import json
-
+import io, json
 from gemdelegate.output import emit_stream_progress
 
 
 def test_emit_stream_progress_jsonl() -> None:
     buf = io.StringIO()
     emit_stream_progress(
-        task_id="t123",
-        progress_percent=60,
-        status_summary="Running pytest",
-        estimated_remaining_seconds=120,
-        fmt="jsonl",
-        stdout=buf,
+        task_id="t123", progress_percent=60, status_summary="Running pytest", estimated_remaining_seconds=120, fmt="jsonl", stdout=buf
     )
     payload = json.loads(buf.getvalue().strip())
-    assert payload["type"] == "progress"
-    assert payload["task_id"] == "t123"
-    assert payload["progress_percent"] == 60
-    assert payload["estimated_remaining_seconds"] == 120
+    assert payload["type"] == "progress" and payload["task_id"] == "t123" and payload["progress_percent"] == 60
 ```
 
-Add to `tests/unit/test_runner.py`:
+Add to `tests/unit/test_runner.py` & `tests/test_continue_session.py`:
 - Test `execute_ask` embeds worker skill + `"No human approvals are needed."` on initial turn and omits skill on `--continue`.
-- Test `execute_ask` forwards `ui_mode="chat"` to backend and saves `ui_mode="chat"` in `ChatSession`.
-- Test `RESPONSE_TIMEOUT` marks active task `status == "failed"` with `fail_reason == "inactivity timeout"`, and suppresses `"already reported"` `ValueError` if task was already reported.
-- Test `on_dom_activity` throttles `touch_task_activity` writes to at most once every 30s.
+- Test `execute_ask` forwards `ui_mode="chat"` to backend, saves `ui_mode="chat"` in `ChatSession`, and `--continue` without `--mode` reuses `saved.ui_mode`.
+- Test legacy `session.json` without `"ui_mode"` loads cleanly (`"task"` if `task_mode=True` else `"chat"`).
+- Test `RESPONSE_TIMEOUT` marks active task `status == "failed"` (`fail_reason == "inactivity timeout"`), and suppresses `"already reported"` `ValueError` on timeout/report race.
+- Test `on_dom_activity` throttles `touch_task_activity()` writes to at most once every 30s.
 
 - [ ] **Step 2: Run tests to verify they fail**
 
-Run: `uv run pytest tests/unit/test_output.py tests/unit/test_runner.py -k "emit_stream_progress or worker_skill or ui_mode or timeout_marks_failed" -v`
+Run: `uv run pytest tests/unit/test_output.py tests/unit/test_runner.py tests/test_continue_session.py -k "emit_stream_progress or worker_skill or ui_mode or timeout_marks_failed" -v`
 Expected: FAIL.
 
 - [ ] **Step 3: Implement `output.py`, `session.py`, and `runner.py` updates**
 
 - Add `emit_stream_progress()` in `src/gemdelegate/output.py`.
-- Add `ui_mode: str = "task"` to `ChatSession`, `load_session()`, and `save_session()` in `src/gemdelegate/session.py`.
-- In `src/gemdelegate/runner.py`: remove `pull_task` / `task_delivery` / `build_wakeup_prompt`; load worker skill via `load_worker_skill(cfg.mcp.worker_skill_path)`; pass `include_skill=not is_continuation` to `build_inline_prompt()`; wire `ui_mode`, `page_load_timeout_s`, `max_task_duration_s`, `submit_delay_min_s`, `submit_delay_max_s`, `on_activity_check`, throttled `on_dom_activity` (30s), `on_progress`, and `fail_task(task.task_id, reason="inactivity timeout")` inside `except GemdelegateError` when `exc.code == "RESPONSE_TIMEOUT"` (suppressing `ValueError`, `OSError`).
+- Add `ui_mode: str = "task"` to `ChatSession`, `load_session()` (with legacy fallback), and `save_session()` in `src/gemdelegate/session.py`.
+- In `src/gemdelegate/runner.py`: load worker skill via `load_worker_skill(cfg.mcp.worker_skill_path)`; pass `include_skill=not is_continuation` to `build_inline_prompt()`; pass `submit_delay_min_s=cfg.limits.submit_delay_min_s`, `submit_delay_max_s=cfg.limits.submit_delay_max_s` into `PlaywrightBackend(...)`; wire `ui_mode` (defaulting to `saved.ui_mode` on `--continue` when omitted, else `cfg.limits.default_mode`), `page_load_timeout_s`, `max_task_duration_s`, `on_activity_check`, throttled `on_dom_activity` (30s), `on_progress`, and `fail_task(task.task_id, reason="inactivity timeout")` inside `except GemdelegateError` when `exc.code == "RESPONSE_TIMEOUT"` (suppressing `ValueError`, `OSError`).
 
 - [ ] **Step 4: Run tests to verify they pass**
 
 Run: `uv run pytest tests/unit/test_output.py tests/unit/test_runner.py tests/test_continue_session.py -v`
-Expected: PASS (remove old `--pull-task` / `pull_task=True` test cases in `test_runner.py`).
+Expected: PASS.
 
 - [ ] **Step 5: Commit**
 
@@ -682,38 +539,35 @@ git commit -m "[7] Wire worker skill, Chat/Task mode, progress streaming, and ti
 
 ---
 
-### Task 7: CLI Surface (`--mode`, Remove `--pull-task`, `gmd task status`, Help Catalog)
+### Task 7: CLI Surface (`--mode`, `gmd task status` Progress/Fail Columns, Help Catalog)
 
 **Files:**
-- Modify: `src/gemdelegate/cli.py`
-- Modify: `src/gemdelegate/cli_task.py`
-- Modify: `src/gemdelegate/cli_catalog.py`
-- Test: `tests/unit/test_cli.py`
-- Test: `tests/test_task_cli.py`
+- Modify: `src/gemdelegate/cli.py`, `src/gemdelegate/cli_task.py`, `src/gemdelegate/cli_catalog.py`
+- Test: `tests/unit/test_cli.py`, `tests/test_task_cli.py`
 
 **Interfaces:**
-- Produces in `gemdelegate.cli`: `ask_cmd(..., mode: UiModeArg | None = None)` (no `pull_task`), wired to `emit_stream_progress`.
+- Produces in `gemdelegate.cli`: `ask_cmd(..., mode: UiModeArg | None = None)` wired to `emit_stream_progress`.
 - Produces in `gemdelegate.cli_task`: `_task_row` includes `progress_percent`, `status_summary`, `estimated_remaining_seconds`, `fail_reason`.
 
 - [ ] **Step 1: Write the failing tests**
 
 Add to `tests/unit/test_cli.py`:
-- Verify `gmd ask --pull-task` fails with usage error (exit `2`).
 - Verify `gmd ask --mode chat "Hello"` passes `ui_mode="chat"` to `execute_ask()`.
+- Verify `gmd ask --help` stays within leaf help budgets (≤55 lines / ≤4,500 chars).
 
 Add to `tests/test_task_cli.py`:
 - Verify `gmd task status <id>` displays `progress_percent`, `status_summary`, `estimated_remaining_seconds`, and `fail_reason` for in-progress and failed tasks.
 
 - [ ] **Step 2: Run tests to verify they fail**
 
-Run: `uv run pytest tests/unit/test_cli.py tests/test_task_cli.py -k "pull_task or mode_chat or progress" -v`
+Run: `uv run pytest tests/unit/test_cli.py tests/test_task_cli.py -k "mode_chat or progress" -v`
 Expected: FAIL.
 
 - [ ] **Step 3: Update `cli.py`, `cli_task.py`, and `cli_catalog.py`**
 
-- In `src/gemdelegate/cli.py`: remove `pull_task`, add `UiModeArg(StrEnum)` (`task`, `chat`) and `--mode` option, wire `_on_progress` → `emit_stream_progress()`.
+- In `src/gemdelegate/cli.py`: add `UiModeArg(StrEnum)` (`task`, `chat`) and concise single-line `--mode` option, wire `_on_progress` → `emit_stream_progress()`.
 - In `src/gemdelegate/cli_task.py`: update `_task_row()` with `progress_percent`, `status_summary`, `estimated_remaining_seconds`, and `fail_reason`.
-- In `src/gemdelegate/cli_catalog.py`: replace `--pull-task` with `--mode task|chat` in `ask` metadata, update `mcp-stdio` description to mention `report_task_progress` and `report_task_done`, and ensure all help budgets stay within limits.
+- In `src/gemdelegate/cli_catalog.py`: add `--mode task|chat` to `ask` metadata and update `mcp-stdio` description to mention `report_task_progress` and `report_task_done`.
 
 - [ ] **Step 4: Run tests to verify they pass**
 
@@ -724,7 +578,7 @@ Expected: PASS.
 
 ```bash
 git add src/gemdelegate/cli.py src/gemdelegate/cli_task.py src/gemdelegate/cli_catalog.py tests/unit/test_cli.py tests/test_task_cli.py
-git commit -m "[7] Add --mode flag, remove --pull-task, and surface progress in task status CLI"
+git commit -m "[7] Add --mode flag and surface progress/fail status in task CLI"
 ```
 
 ---
@@ -732,13 +586,12 @@ git commit -m "[7] Add --mode flag, remove --pull-task, and surface progress in 
 ### Task 8: Documentation, Changelog, & Full Verification
 
 **Files:**
-- Modify: `AGENTS.md`
-- Modify: `docs/mcp-hub-setup.md`
-- Modify: `CHANGELOG.md`
+- Modify: `AGENTS.md`, `README.md`, `docs/mcp-hub-setup.md`, `CHANGELOG.md`
 
 - [ ] **Step 1: Update documentation and append `CHANGELOG.md`**
 
 - Update `AGENTS.md`: replace `get_pending_task` with `report_task_progress` in Architecture item 7, note browser-UI-only delivery and Chat/Task mode.
+- Update `README.md` (lines 3, 33–34, 53–54): remove `--pull-task`, `get_pending_task`, `task_delivery`, `max_prompt_bytes`; update defaults (`timeout_s = 900`, `task_ttl_s = 900`, `page_load_timeout_s = 120`) and document `--mode task|chat` & `report_task_progress`.
 - Update `docs/mcp-hub-setup.md`: remove pull-mode / `--pull-task` / `get_pending_task` instructions; document `gmd__report_task_progress` + `gmd__report_task_done`, 15-minute sliding timeout, and bundled worker skill.
 - Append one line to `CHANGELOG.md` (append-only, zero `-` lines, ≤150 chars):
   `- Harden Gemini Web UI startup (2m load, tab/composer reuse, 1-2s delay), drop pull mode, add Chat mode, 15m progress watchdog, and worker skill [7]`
@@ -751,6 +604,6 @@ Expected: `ruff`, `mypy`, `pytest` (≥75% coverage), and `scripts/verify-cli` a
 - [ ] **Step 3: Commit**
 
 ```bash
-git add AGENTS.md docs/mcp-hub-setup.md CHANGELOG.md
+git add AGENTS.md README.md docs/mcp-hub-setup.md CHANGELOG.md
 git commit -m "[7] Update docs and changelog for Gemini Web UI hardening and progress reporting"
 ```

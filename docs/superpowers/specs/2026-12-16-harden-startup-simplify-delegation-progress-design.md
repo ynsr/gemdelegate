@@ -39,8 +39,9 @@ Harden `gemdelegate` (`gmd`) against slow network startups and long-running task
 **Design:**
 1. Add `page_load_timeout_s: int = 120` to `LimitsConfig` in `src/gemdelegate/config.py` with a validator requiring `v > 0`.
 2. Add `page_load_timeout_s: float = 120.0` parameter to `GeminiBackend.ask()`, `GeminiBackend.probe_auth()`, `FakeBackend.ask()`, `FakeBackend.probe_auth()`, `PlaywrightBackend.ask()`, and `PlaywrightBackend.probe_auth()`.
-3. Replace all three hardcoded `timeout=30000` calls with `timeout=int(page_load_timeout_s * 1000)`:
+3. Replace all three hardcoded `timeout=30000` calls with `timeout=int(page_load_timeout_s * 1000)` and pass `page_load_timeout_s=float(cfg.limits.page_load_timeout_s)` across all callers:
    - `runner.py` passes `page_load_timeout_s=float(ctx.cfg.limits.page_load_timeout_s)` in `_run_turn()` and `execute_status()`.
+   - `doctor.py` passes `page_load_timeout_s=float(cfg.limits.page_load_timeout_s)` in `be.probe_auth(...)`.
    - `inspect_runner.py` passes `timeout=int(cfg.limits.page_load_timeout_s * 1000)` in `execute_inspect()`.
 
 ---
@@ -66,8 +67,8 @@ Harden `gemdelegate` (`gmd`) against slow network startups and long-running task
    - Delete `--pull-task` CLI option from `ask_cmd()`.
    - Delete `pull_task` parameter from `execute_ask()` and `task_delivery` from `_TurnContext`.
    - `_run_turn()` always uses `build_inline_prompt()`.
-5. Docs & setup:
-   - Update `src/gemdelegate/setup_mcp.py`, `src/gemdelegate/cli_catalog.py`, `AGENTS.md`, and `docs/mcp-hub-setup.md` to document the 2-tool MCP server (`gmd__report_task_progress` and `gmd__report_task_done`) and remove all pull-mode / `--pull-task` references.
+5. Docs, CLI metadata, & setup:
+   - Update `src/gemdelegate/setup_mcp.py`, `src/gemdelegate/cli_catalog.py` (removing `"44 KB prompt cap."` and `"pending or claimed"`), `src/gemdelegate/cli_task.py` (`cancel` docstring), `src/gemdelegate/task_queue.py` (`cancel_task` docstring), `AGENTS.md`, `README.md`, and `docs/mcp-hub-setup.md` to document the 2-tool MCP server (`gmd__report_task_progress` and `gmd__report_task_done`) and remove all pull-mode / `--pull-task` / `"claimed"` references.
 
 ---
 
@@ -108,6 +109,7 @@ Harden `gemdelegate` (`gmd`) against slow network startups and long-running task
      - Acquires task `FileLock`. If task exists, `status == "pending"`, and `ts <= rec.expires_at`: sets `rec.last_activity_at = ts`, slides `rec.expires_at = ts + rec.ttl_s`, writes record, and returns `True`. Otherwise returns `False`.
    - Add `fail_task(task_id: str, *, reason: str = "inactivity timeout", now: float | None = None) -> TaskRecord`:
      - Acquires task `FileLock`. Rejects missing task or `status == "reported"`. If already `"failed"`, returns `rec`. Otherwise sets `rec.status = "failed"`, `rec.failed_at = ts`, `rec.fail_reason = reason`, writes record, and returns `rec`.
+   - Update `cancel_task()` to reject `status == "failed"` (keeping terminal failure state immutable).
    - Update `report_task_done()`:
      - Reject `status == "failed"` with `ValueError(f"task {task_id!r} failed: {rec.fail_reason or 'inactivity timeout'}")`.
      - Reject `ts > rec.expires_at` with `ValueError(f"task {task_id!r} timed out after inactivity")`.
@@ -150,8 +152,8 @@ Harden `gemdelegate` (`gmd`) against slow network startups and long-running task
      - Record `loop_start = time.monotonic()` and `deadline = loop_start + timeout_s`.
      - On each tick:
        - If `max_task_duration_s > 0` and `(now - loop_start) >= max_task_duration_s`: break out as timeout.
-       - If `on_activity_check is not None and on_activity_check()`: reset `deadline = now + timeout_s`.
-       - If `len(current_text) > len(emitted)`: reset `deadline = now + timeout_s` and call `on_dom_activity()` if set.
+       - If `on_activity_check is not None and on_activity_check()`: reset `deadline = now + timeout_s` **only when `not nudged`** (preserving the 30s `nudge_wait_s` window once a nudge has been sent).
+       - If `len(current_text) > len(emitted)`: reset `deadline = now + timeout_s` **only when `not nudged`**, and call `on_dom_activity()` if set.
      - On timeout (loop exits without `nudged` reply):
        - Best-effort click the first visible `self.selectors.stop_button` (do **not** send an extra chat prompt to Gemini Web).
        - Raise `GemdelegateError("RESPONSE_TIMEOUT", f"Gemini response timed out after {timeout_s}s of inactivity", "increase --timeout or ensure progress heartbeats are reported")`.
@@ -174,7 +176,7 @@ Harden `gemdelegate` (`gmd`) against slow network startups and long-running task
      - Normalize `current_url = str(getattr(page, "url", "")).rstrip("/")` and `norm_target = target_url.rstrip("/")`.
      - Skip `page.goto(...)` whenever `current_url == norm_target` (applies to both fresh `/app` asks and `--continue`/`--chat-url` continuations).
 2. **Composer text check (`src/gemdelegate/dom_extract.py`):**
-   - Add `async def read_composer_text(composer: Any) -> str` (reads `inner_text()`, falling back to `input_value()` if available, stripped).
+   - Add `async def read_composer_text(composer: Any) -> str`: try `inner_text()` first; if empty (or on error), try `input_value()` (for `<textarea>` fallback selectors), suppressing missing-method errors so minimal fake locators in tests return `""`.
    - Add `async def prepare_composer_prompt(page: Any, composer: Any, prompt: str, *, click_and_pace: Callable[[Any], Awaitable[None]], input_prompt: Callable[[Any, Any, str], Awaitable[None]]) -> str`:
      - Reads `existing = await read_composer_text(composer)`.
      - If `not existing`: clicks composer (`click_and_pace`) and calls `input_prompt(page, composer, prompt)` → returns `"inserted"`.
@@ -182,7 +184,7 @@ Harden `gemdelegate` (`gmd`) against slow network startups and long-running task
      - Otherwise (non-empty and different): clicks composer, clears via `page.keyboard.press("ControlOrMeta+A")` + `page.keyboard.press("Backspace")` (falling back to `composer.fill("")` if `page.keyboard` is unavailable), then calls `input_prompt(page, composer, prompt)` → returns `"replaced"`.
 3. **Random 1–2s pre-submit delay (`src/gemdelegate/config.py` & `src/gemdelegate/backend.py`):**
    - Add `submit_delay_min_s: float = 1.0` and `submit_delay_max_s: float = 2.0` to `LimitsConfig` (validators: both `>= 0`, `submit_delay_min_s <= submit_delay_max_s`).
-   - Pass `submit_delay_min_s`, `submit_delay_max_s`, and injectable `uniform_fn: Callable[[float, float], float] = random.uniform` to `PlaywrightBackend.__init__()`.
+   - Add `submit_delay_min_s: float = 0.0`, `submit_delay_max_s: float = 0.0` (matching `pace_after_click_s = 0.0` so offline unit tests instantiating `PlaywrightBackend()` directly are not slowed down), and injectable `uniform_fn: Callable[[float, float], float] = random.uniform` to `PlaywrightBackend.__init__()`; `runner.py` passes `cfg.limits.submit_delay_min_s` and `cfg.limits.submit_delay_max_s`.
    - Add `async def _pre_submit_delay(self) -> None`: computes `delay = self._uniform_fn(self.submit_delay_min_s, self.submit_delay_max_s)` and calls `await self._sleep_fn(delay)` if `delay > 0`.
    - Call `await self._pre_submit_delay()` immediately before clicking Send / pressing Enter for both initial prompts and nudge prompts.
 
@@ -211,7 +213,7 @@ Harden `gemdelegate` (`gmd`) against slow network startups and long-running task
 2. **CLI & runner (`src/gemdelegate/cli.py`, `runner.py`, `session.py`):**
    - Add `UiModeArg(StrEnum)` (`task`, `chat`) and `--mode` option on `ask_cmd()` (default `None` → `cfg.limits.default_mode`).
    - Pass `ui_mode: UiMode` through `execute_ask()`, `_TurnContext`, and `GeminiBackend.ask()`.
-   - Record `ui_mode: str = "task"` on `ChatSession` in `src/gemdelegate/session.py` (keeping `task_mode: bool` derived as `ui_mode == "task"` for backward compatibility with existing session JSON files).
+   - Record `ui_mode: str = "task"` on `ChatSession` in `src/gemdelegate/session.py` (keeping `task_mode: bool` derived as `ui_mode == "task"` for backward compatibility). In `load_session()`, default missing `"ui_mode"` in legacy session JSON files to `"task" if task_mode else "chat"`, validate `"ui_mode" in ("task", "chat")` when present, and when `--continue` is used without `--mode`, default to `saved.ui_mode` (falling back to `cfg.limits.default_mode` when `--chat-url` is passed without a saved session).
    - Both `task` and `chat` modes keep MCP enabled by default (users can pass `--no-prefix` or `--allow-dom-fallback` for plain DOM chat).
 3. **Mode toggle helper (`src/gemdelegate/dom_extract.py`):**
    - Add `ensure_ui_mode(page, mode: UiMode, *, task_selectors, chat_selectors, first_visible, required=True, verify_timeout_s=2.0, verify_poll_s=0.1, pace_after_click_s=0.0, sleep_fn=None) -> bool` (keeping `ensure_task_mode` as a thin wrapper or replacing its single caller in `backend.py`):
@@ -276,15 +278,16 @@ Harden `gemdelegate` (`gmd`) against slow network startups and long-running task
   - `src/gemdelegate/backend.py` (120s page load timeout, `bring_to_front`, URL-match skip `goto`, composer text check, random 1–2s pre-submit delay, `ui_mode`, sliding watchdog + Stop on timeout)
   - `src/gemdelegate/runner.py` (remove pull-mode, wire `page_load_timeout_s`, `ui_mode`, `max_task_duration_s`, `on_progress`, throttled `on_dom_activity`, `fail_task` on `RESPONSE_TIMEOUT`, worker skill loading)
   - `src/gemdelegate/inspect_runner.py` (use `cfg.limits.page_load_timeout_s`)
+  - `src/gemdelegate/doctor.py` (pass `page_load_timeout_s=float(cfg.limits.page_load_timeout_s)` to `be.probe_auth(...)`)
   - `src/gemdelegate/session.py` (record `ui_mode`)
   - `src/gemdelegate/output.py` (add `emit_stream_progress`)
   - `src/gemdelegate/cli.py` (remove `--pull-task`, add `--mode`, wire `on_progress`)
-  - `src/gemdelegate/cli_task.py` (display progress & fail reason in `gmd task status`)
-  - `src/gemdelegate/cli_catalog.py` (update `ask` and `mcp-stdio` help metadata)
+  - `src/gemdelegate/cli_task.py` (display progress & fail reason in `gmd task status`, update `cancel` docstring)
+  - `src/gemdelegate/cli_catalog.py` (update `ask`, `task cancel`, and `mcp-stdio` help metadata)
   - `src/gemdelegate/setup_mcp.py` (update next steps to list `gmd__report_task_progress` & `gmd__report_task_done`)
-  - `AGENTS.md`, `docs/mcp-hub-setup.md`, `CHANGELOG.md`
+  - `AGENTS.md`, `README.md`, `docs/mcp-hub-setup.md`, `CHANGELOG.md`
 - **Tests (update & add):**
-  - `tests/unit/test_config.py`, `tests/unit/test_task_queue.py`, `tests/unit/test_mcp_stdio.py`, `tests/unit/test_runner.py`, `tests/unit/test_backend.py`, `tests/unit/test_dom_extract.py`, `tests/unit/test_cli.py`, `tests/unit/test_output.py`, `tests/unit/test_cli_task.py` (or existing test files matching repo layout).
+  - `tests/unit/test_config.py`, `tests/unit/test_task_queue.py`, `tests/unit/test_mcp_stdio.py`, `tests/unit/test_setup_mcp.py`, `tests/unit/test_runner.py`, `tests/unit/test_backend.py`, `tests/unit/test_dom_fixtures.py`, `tests/unit/test_cli.py`, `tests/unit/test_output.py`, `tests/test_task_cli.py`, `tests/test_continue_session.py`, `tests/test_completed_unreported.py`, `tests/test_selectors_and_inspect.py`.
 
 ---
 
