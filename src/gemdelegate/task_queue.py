@@ -24,10 +24,12 @@ MAX_PROGRESS_SUMMARY_BYTES = 4 * 1024
 REMOTE_WORKSPACE_RULE = (
     "If a requested CLI tool, repository file, or skill is not available in your local environment, "
     "use the connected GemBridge MCP server tools to inspect, edit, and run commands on the remote machine workspace.\n"
-    "Use GemBridge MCP tools in batch mode and issue independent searches, whole-file reads, and edits in parallel "
-    "per turn—chaining shell commands with `&&`/`;` to combine execution, validation, and status/diff checks, fixing "
-    "all reported errors before re-running, never repeating unchanged reads or passing checks without new edits, and "
-    "never skipping required verification—to minimize round-trips and latency."
+    "Use GemBridge batch tools (`workspace_spec(include=[...])`, `files_search_batch`, `files_read_batch`, "
+    "`files_patch(files=[...])`) and issue independent searches, whole-file reads, and edits in parallel per turn "
+    "to minimize round-trips and latency. "
+    "Chain dependent shell steps with `&&` and independent checks with `;`, use `job_submit(wait_sec=15)` for "
+    "commands expected to exceed 20-30s, fix all reported errors before re-running, never repeat unchanged reads "
+    "or passing checks without new edits, and never skip required verification."
 )
 _TASK_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
 

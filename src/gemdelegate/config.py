@@ -117,6 +117,14 @@ class LimitsConfig(pydantic.BaseModel):
     type_delay_ms: int = 45
     default_mode: UiMode = "task"
     default_thinking_level: ThinkingLevel = "medium"
+    transient_retries: int = 1
+
+    @pydantic.field_validator("transient_retries")
+    @classmethod
+    def _non_negative_transient_retries(cls, v: int) -> int:
+        if v < 0:
+            raise ValueError("transient_retries must be >= 0")
+        return v
 
     @pydantic.field_validator("page_load_timeout_s")
     @classmethod

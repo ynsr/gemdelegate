@@ -187,6 +187,7 @@ def _run_turn(
     include_mention: bool = True,
     warn_workspace: bool = False,
     attempt: int = 0,
+    captured_chat_url: list[str] | None = None,
 ) -> AskResult:
     """Execute one Gemini turn (MCP task enqueue/poll/nudge or DOM fallback) with halt & partial-stream handling."""
     emitted_any = False
@@ -279,6 +280,25 @@ def _run_turn(
         on_activity_check_cb = _check_progress_activity
         on_dom_activity_cb = _on_dom_activity
 
+    def _on_chat_url(url: str) -> None:
+        if not is_continuable_chat_url(url):
+            return
+        if captured_chat_url is not None and (not captured_chat_url or captured_chat_url[-1] != url):
+            captured_chat_url.append(url)
+        with contextlib.suppress(OSError):
+            save_session(
+                ctx.acquired.name,
+                ctx.repo_path,
+                ChatSession(
+                    chat_url=url,
+                    mentioned_app=(ctx.cfg.mcp.app_mention.strip() or "@Gembridge") if ctx.use_mcp else "",
+                    task_mode=(ctx.ui_mode == "task"),
+                    ui_mode=ctx.ui_mode,
+                    model=ctx.model,
+                    updated_at=_utc_iso(),
+                ),
+            )
+
     if attempt == 0 and ctx.on_start is not None:
         ctx.on_start(
             ctx.model,
@@ -330,6 +350,7 @@ def _run_turn(
                 ui_mode=ctx.ui_mode,
                 on_activity_check=on_activity_check_cb,
                 on_dom_activity=on_dom_activity_cb,
+                on_chat_url=_on_chat_url,
                 max_task_duration_s=float(ctx.cfg.limits.max_task_duration_s),
                 **({"dump_dom_dir": ctx.dump_dom} if ctx.dump_dom is not None else {}),
             )
@@ -340,8 +361,11 @@ def _run_turn(
                 cancel_task(task.task_id, reason="signal")
         raise
     except GemdelegateError as exc:
-        if exc.code == "RESPONSE_TIMEOUT" and task is not None:
-            reason = "hard duration ceiling" if "max_task_duration_s" in exc.message else "inactivity timeout"
+        if exc.code in ("RESPONSE_TIMEOUT", "TRANSIENT_UI_ERROR") and task is not None:
+            if exc.code == "TRANSIENT_UI_ERROR":
+                reason = "transient UI error"
+            else:
+                reason = "hard duration ceiling" if "max_task_duration_s" in exc.message else "inactivity timeout"
             with contextlib.suppress(ValueError, OSError, Timeout):
                 fail_task(task.task_id, reason=reason)
         if exc.code in HALT_ERROR_CODES:
@@ -574,15 +598,49 @@ def execute_ask(
                 on_progress=on_progress,
                 t0=t0,
             )
-            result = _run_turn(
-                turn_ctx,
-                raw_prompt=prepared.raw_prompt,
-                dom_prompt=prepared.final_prompt,
-                turn_chat_url=effective_chat_url,
-                is_continuation=is_continuation,
-                include_mention=include_mention,
-                warn_workspace=True,
-            )
+            captured_urls: list[str] = []
+            max_transient_retries = max(0, int(cfg.limits.transient_retries))
+            transient_attempt = 0
+            turn_raw_prompt = prepared.raw_prompt
+            turn_dom_prompt = prepared.final_prompt
+            turn_url = effective_chat_url
+            turn_is_cont = is_continuation
+            turn_include_mention = include_mention
+            while True:
+                try:
+                    result = _run_turn(
+                        turn_ctx,
+                        raw_prompt=turn_raw_prompt,
+                        dom_prompt=turn_dom_prompt,
+                        turn_chat_url=turn_url,
+                        fallback_chat_url=turn_url or "",
+                        is_continuation=turn_is_cont,
+                        include_mention=turn_include_mention,
+                        warn_workspace=(transient_attempt == 0),
+                        attempt=transient_attempt,
+                        captured_chat_url=captured_urls,
+                    )
+                    break
+                except GemdelegateError as exc:
+                    retryable = (
+                        exc.code in ("RESPONSE_TIMEOUT", "TRANSIENT_UI_ERROR")
+                        and "max_task_duration_s" not in exc.message
+                        and transient_attempt < max_transient_retries
+                    )
+                    resume_url = (captured_urls[-1] if captured_urls else "") or (turn_url or "")
+                    if not (retryable and is_continuable_chat_url(resume_url)):
+                        raise
+                    transient_attempt += 1
+                    print(
+                        f"warning: {exc.code}; retrying with --continue on {resume_url} "
+                        f"(attempt {transient_attempt}/{max_transient_retries})",
+                        file=sys.stderr,
+                    )
+                    turn_url = resume_url
+                    turn_is_cont = True
+                    turn_include_mention = False
+                    turn_raw_prompt = "Continue the previous task from where it stopped."
+                    turn_dom_prompt = turn_raw_prompt
 
             if not acceptance or result.status != "ok":
                 return result

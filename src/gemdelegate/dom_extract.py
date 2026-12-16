@@ -279,6 +279,39 @@ async def snapshot_responses(page: Any, response_selectors: tuple[str, ...]) -> 
     return before_count, response_fingerprint(last_text)
 
 
+_TRANSIENT_UI_ERROR_MARKERS = (
+    "gemini can't respond right now",
+    "something went wrong",
+    "an error occurred",
+    "couldn't generate a response",
+)
+_TRANSIENT_UI_ERROR_MAX_CHARS = 240
+_ACTIVITY_CONTAINER_SELECTORS = ("model-response", 'div[data-test-id="model-response"]')
+
+
+def is_transient_ui_error(text: str) -> bool:
+    """Return True when a short Gemini response matches a known transient UI error banner."""
+    cleaned = " ".join(text.strip().lower().split())
+    if not cleaned or len(cleaned) > _TRANSIENT_UI_ERROR_MAX_CHARS:
+        return False
+    return any(marker in cleaned for marker in _TRANSIENT_UI_ERROR_MARKERS)
+
+
+async def read_response_activity_fingerprint(page: Any, before_count: int) -> str:
+    """Fingerprint full model-response text (including thinking/tool steps) for liveness tracking."""
+    for sel in _ACTIVITY_CONTAINER_SELECTORS:
+        with contextlib.suppress(Exception):
+            loc = page.locator(sel)
+            cnt = await loc.count()
+            if cnt > before_count:
+                el = loc.nth(cnt - 1)
+                if hasattr(el, "inner_text"):
+                    raw = await el.inner_text()
+                    if isinstance(raw, str) and raw.strip():
+                        return response_fingerprint(raw)
+    return ""
+
+
 async def read_new_response(page: Any, response_selectors: tuple[str, ...], before_count: int) -> str | None:
     """Read Markdown from a newly appended response container (strictly requiring cnt > before_count)."""
     for sel in response_selectors:

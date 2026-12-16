@@ -228,6 +228,7 @@ def test_new_default_timeouts_delays_and_mode() -> None:
     assert cfg.limits.submit_delay_min_s == 1.0
     assert cfg.limits.submit_delay_max_s == 2.0
     assert cfg.limits.default_mode == "task"
+    assert cfg.limits.transient_retries == 1
     assert cfg.mcp.task_ttl_s == 900
 
 
@@ -238,18 +239,26 @@ def test_limits_submit_delay_and_page_load_validation() -> None:
         LimitsConfig(page_load_timeout_s=0)
     with pytest.raises(ValueError, match="max_task_duration_s"):
         LimitsConfig(max_task_duration_s=-1)
+    with pytest.raises(ValueError, match="transient_retries"):
+        LimitsConfig(transient_retries=-1)
 
 
-def test_removed_mcp_keys_fail_with_config_error(monkeypatch, tmp_path) -> None:
-    cfg_dir = tmp_path / "cfg"
+@pytest.mark.parametrize(
+    ("key", "line"),
+    [
+        ("task_delivery", 'task_delivery = "pull"'),
+        ("max_prompt_bytes", "max_prompt_bytes = 44000"),
+        ("worker_skill_path", 'worker_skill_path = "/tmp/skill.md"'),
+    ],
+)
+def test_removed_mcp_keys_fail_with_config_error(monkeypatch, tmp_path, key: str, line: str) -> None:
+    cfg_dir = tmp_path / f"cfg_{key}"
     cfg_dir.mkdir(parents=True, exist_ok=True)
     cfg_file = cfg_dir / "config.toml"
-    cfg_file.write_text(
-        '[mcp]\ntask_delivery = "pull"\nmax_prompt_bytes = 44000\nworker_skill_path = "/tmp/skill.md"\n',
-        encoding="utf-8",
-    )
+    cfg_file.write_text(f"[mcp]\n{line}\n", encoding="utf-8")
     monkeypatch.setenv("GEMDELEGATE_CONFIG_DIR", str(cfg_dir))
     with pytest.raises(GemdelegateError) as exc_info:
         load_config()
     assert exc_info.value.code == "CONFIG_ERROR"
     assert str(cfg_file) in exc_info.value.message
+    assert key in exc_info.value.message

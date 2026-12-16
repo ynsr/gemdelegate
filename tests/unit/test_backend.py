@@ -1411,3 +1411,225 @@ def test_backend_sliding_watchdog_and_nudge_cap(monkeypatch, tmp_path):
     elapsed = time.monotonic() - t0
     assert res2.response == "static response"
     assert elapsed < 4.5
+
+
+def test_is_transient_ui_error_classifier() -> None:
+    from gemdelegate.dom_extract import is_transient_ui_error
+
+    assert is_transient_ui_error("Gemini can't respond right now. Try again later.") is True
+    assert is_transient_ui_error("  Something went wrong. Please try again. ") is True
+    assert is_transient_ui_error("") is False
+    # Long legitimate response quoting the phrase must NOT trigger transient error detection
+    assert is_transient_ui_error("Detailed review: " + ("x" * 260) + " Gemini can't respond right now.") is False
+
+
+def test_backend_reload_recovery_and_dom_activity_liveness(monkeypatch, tmp_path) -> None:
+    import types
+
+    import gemdelegate.backend as backend_mod
+    from gemdelegate.backend import PlaywrightBackend
+    from gemdelegate.errors import GemdelegateError
+
+    monkeypatch.setattr(backend_mod, "ensure_cdp_browser", lambda *a, **kw: types.SimpleNamespace(ws_url="ws://1"))
+    monkeypatch.setattr(backend_mod, "resolve_browser_binary", lambda *a, **kw: "/usr/bin/chrome")
+    monkeypatch.setattr(backend_mod.random, "uniform", lambda a, b: 0.0)
+
+    async def _noop(*a, **kw):
+        return True
+
+    monkeypatch.setattr(backend_mod, "ensure_ui_mode", _noop)
+    monkeypatch.setattr(backend_mod, "prepare_composer_prompt", _noop)
+    monkeypatch.setattr(backend_mod, "snapshot_responses", lambda *a, **kw: asyncio.sleep(0, result=(0, "")))
+
+    class _FakeLoc:
+        def __init__(self, count: int = 0) -> None:
+            self._count = count
+
+        @property
+        def first(self):
+            return self
+
+        async def count(self) -> int:
+            return self._count
+
+        async def is_visible(self) -> bool:
+            return self._count > 0
+
+        async def wait_for(self, state: str = "visible", timeout: int = 0) -> None:
+            if self._count == 0:
+                raise RuntimeError("not visible")
+
+        async def click(self, timeout: int = 0) -> None:
+            return None
+
+        async def press(self, _key: str) -> None:
+            return None
+
+        async def fill(self, _text: str) -> None:
+            return None
+
+    goto_urls: list[str] = []
+    state = {"reloaded": False, "mode": "timeout_recover", "activity_step": 0}
+
+    class _FakePage:
+        url = "https://gemini.google.com/app"
+        _gmd_tz_override = "UTC"
+
+        def on(self, _evt: str, _fn) -> None:
+            return None
+
+        def remove_listener(self, _evt: str, _fn) -> None:
+            return None
+
+        async def goto(self, url: str, **_kw) -> None:
+            goto_urls.append(url)
+            if url == "https://gemini.google.com/app/chat99":
+                state["reloaded"] = True
+            self.url = url
+
+        def locator(self, sel: str):
+            if "contenteditable" in sel or "textarea" in sel or "send" in sel.lower():
+                return _FakeLoc(1)
+            return _FakeLoc(0)
+
+        async def bring_to_front(self) -> None:
+            return None
+
+        async def evaluate(self, _script: str, _arg=None):
+            return ""
+
+    page = _FakePage()
+
+    class _FakeBrowser:
+        contexts = [types.SimpleNamespace(pages=[page])]
+
+        async def close(self) -> None:
+            return None
+
+    class _FakePW:
+        chromium = types.SimpleNamespace(
+            executable_path="/usr/bin/chrome",
+            connect_over_cdp=lambda _ws: asyncio.sleep(0, result=_FakeBrowser()),
+        )
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    monkeypatch.setitem(
+        __import__("sys").modules,
+        "playwright.async_api",
+        types.SimpleNamespace(async_playwright=lambda: _FakePW()),
+    )
+
+    async def _fake_read_new(_p, _sels, _before):
+        page.url = "https://gemini.google.com/app/chat99"
+        if state["mode"] == "timeout_recover":
+            return "Recovered after reload" if state["reloaded"] else None
+        if state["mode"] == "transient_error":
+            return "Gemini can't respond right now. Try again later."
+        return None
+
+    async def _fake_act_fp(_p, _before):
+        if state["mode"] == "dom_activity" and state["activity_step"] < 2:
+            state["activity_step"] += 1
+            return f"fp-{state['activity_step']}"
+        return ""
+
+    monkeypatch.setattr(backend_mod, "read_new_response", _fake_read_new)
+    monkeypatch.setattr(backend_mod, "read_response_activity_fingerprint", _fake_act_fp)
+
+    be = PlaywrightBackend()
+    be.pace_after_click_s = 0.0
+    monkeypatch.setattr(be, "_check_page_state", _noop)
+    monkeypatch.setattr(be, "_verify_page_identity", _noop)
+    monkeypatch.setattr(be, "_handle_known_or_unknown_dialogs", lambda *a, **kw: asyncio.sleep(0))
+
+    # 1. Timeout triggers reload of continuable chat_url and recovers completed response
+    notified: list[str] = []
+    res = asyncio.run(
+        be.ask(
+            prompt="hi",
+            profile_dir=tmp_path,
+            proxy_url="socks5://127.0.0.1:1080",
+            timezone="UTC",
+            model=None,
+            chat_url=None,
+            timeout_s=0.04,
+            poll_interval_ms=10,
+            settle_ms=10,
+            headed=True,
+            max_concurrency=1,
+            on_chat_url=notified.append,
+        )
+    )
+    assert res.response == "Recovered after reload"
+    assert res.chat_url == "https://gemini.google.com/app/chat99"
+    assert notified == ["https://gemini.google.com/app/chat99"]
+    assert "https://gemini.google.com/app/chat99" in goto_urls
+
+    # 2. Persistent transient UI error reloads once, then raises TRANSIENT_UI_ERROR
+    goto_urls.clear()
+    state["reloaded"] = False
+    state["mode"] = "transient_error"
+    page.url = "https://gemini.google.com/app"
+    orig_rs = backend_mod.ReplyStability
+    monkeypatch.setattr(
+        backend_mod,
+        "ReplyStability",
+        lambda: orig_rs(required_samples=1, min_interval_s=0.0),
+    )
+    with pytest.raises(GemdelegateError) as exc_err:
+        asyncio.run(
+            be.ask(
+                prompt="hi",
+                profile_dir=tmp_path,
+                proxy_url="socks5://127.0.0.1:1080",
+                timezone="UTC",
+                model=None,
+                chat_url=None,
+                timeout_s=0.2,
+                poll_interval_ms=10,
+                settle_ms=10,
+                headed=True,
+                max_concurrency=1,
+            )
+        )
+    assert exc_err.value.code == "TRANSIENT_UI_ERROR"
+    assert "https://gemini.google.com/app/chat99" in goto_urls
+
+    # 3. DOM activity fingerprint slides watchdog and invokes on_dom_activity while message-content is empty
+    state["reloaded"] = False
+    state["mode"] = "dom_activity"
+    state["activity_step"] = 0
+    page.url = "https://gemini.google.com/app"
+    dom_touches: list[bool] = []
+    polls = {"n": 0}
+
+    def _on_poll_act():
+        polls["n"] += 1
+        if polls["n"] >= 3:
+            return backend_mod.AskResponse(response="done", model=None, chat_url="https://gemini.google.com/app/chat99")
+        return None
+
+    res3 = asyncio.run(
+        be.ask(
+            prompt="hi",
+            profile_dir=tmp_path,
+            proxy_url="socks5://127.0.0.1:1080",
+            timezone="UTC",
+            model=None,
+            chat_url=None,
+            timeout_s=0.08,
+            poll_interval_ms=15,
+            settle_ms=10,
+            headed=True,
+            max_concurrency=1,
+            on_poll=_on_poll_act,
+            on_dom_activity=lambda: dom_touches.append(True),
+        )
+    )
+    assert res3.response == "done"
+    assert len(dom_touches) >= 2

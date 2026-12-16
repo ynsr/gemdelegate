@@ -22,7 +22,14 @@ from .browser_cdp import close_profile_browser as _close_profile_browser
 from .browser_cdp import ensure_cdp_browser, launch_standalone_login, resolve_browser_binary, shutdown_idle_browser
 from .browser_cdp import patch_webrtc_preferences as patch_webrtc_preferences
 from .config import SelectorsConfig, TypingMode, UiMode
-from .dom_extract import ensure_ui_mode, prepare_composer_prompt, read_new_response, snapshot_responses
+from .dom_extract import (
+    ensure_ui_mode,
+    is_transient_ui_error,
+    prepare_composer_prompt,
+    read_new_response,
+    read_response_activity_fingerprint,
+    snapshot_responses,
+)
 from .dom_inspect import IDENTITY_SELECTORS, dump_page_dom
 from .errors import GemdelegateError
 from .model_match import (
@@ -34,6 +41,7 @@ from .model_match import (
 )
 from .safety import read_identity_marker, verify_account_identity
 from .selectors import SelectorSet, build_selectors
+from .session import is_continuable_chat_url
 
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 
@@ -113,6 +121,7 @@ class GeminiBackend(ABC):
         ui_mode: UiMode = "task",
         on_activity_check: Callable[[], bool] | None = None,
         on_dom_activity: Callable[[], None] | None = None,
+        on_chat_url: Callable[[str], None] | None = None,
         max_task_duration_s: float = 0.0,
     ) -> AskResponse: ...
 
@@ -175,6 +184,7 @@ class FakeBackend(GeminiBackend):
         ui_mode: UiMode = "task",
         on_activity_check: Callable[[], bool] | None = None,
         on_dom_activity: Callable[[], None] | None = None,
+        on_chat_url: Callable[[str], None] | None = None,
         max_task_duration_s: float = 0.0,
     ) -> AskResponse:
         self.calls.append({
@@ -190,11 +200,15 @@ class FakeBackend(GeminiBackend):
             "page_load_timeout_s": page_load_timeout_s, "ui_mode": ui_mode,
             "max_task_duration_s": max_task_duration_s,
             "on_activity_check": on_activity_check, "on_dom_activity": on_dom_activity,
+            "on_chat_url": on_chat_url,
         })
         if self.fail_before_stream is not None:
             raise self.fail_before_stream
         if not self.authenticated:
             raise GemdelegateError("LOGIN_REQUIRED", "session is not authenticated", "run `gemdelegate login`")
+        observed_url = chat_url or self.chat_url
+        if on_chat_url is not None and observed_url:
+            on_chat_url(observed_url)
         if self.on_ask is not None:
             self.on_ask(prompt)
         if on_poll is not None:
@@ -633,6 +647,7 @@ class PlaywrightBackend(GeminiBackend):
         ui_mode: UiMode = "task",
         on_activity_check: Callable[[], bool] | None = None,
         on_dom_activity: Callable[[], None] | None = None,
+        on_chat_url: Callable[[str], None] | None = None,
         max_task_duration_s: float = 0.0,
     ) -> AskResponse:
         from playwright.async_api import async_playwright
@@ -663,8 +678,8 @@ class PlaywrightBackend(GeminiBackend):
                     page.on("response", _on_response)
 
                 target_url = chat_url or GEMINI_APP_URL
-                current_url = str(getattr(page, "url", "")).rstrip("/")
-                if current_url != target_url.rstrip("/"):
+                initial_page_url = str(getattr(page, "url", "")).rstrip("/")
+                if initial_page_url != target_url.rstrip("/"):
                     await page.goto(
                         target_url,
                         wait_until="domcontentloaded",
@@ -729,12 +744,52 @@ class PlaywrightBackend(GeminiBackend):
                 emitted = ""
                 pre_nudge_reply = ""
                 last_change = started_at
+                last_activity_fp = ""
+                last_notified_url = ""
                 saw_response = False
                 nudged = False
+                reloaded_once = False
                 stability = ReplyStability()
+
+                def _continuable_url() -> str | None:
+                    raw_u = str(getattr(page, "url", ""))
+                    if is_continuable_chat_url(raw_u) and (
+                        chat_url is not None or raw_u.rstrip("/") != initial_page_url
+                    ):
+                        return raw_u
+                    return None
+
+                def _notify_chat_url() -> None:
+                    nonlocal last_notified_url
+                    cur_u = _continuable_url()
+                    if cur_u and cur_u != last_notified_url:
+                        last_notified_url = cur_u
+                        if on_chat_url is not None:
+                            on_chat_url(cur_u)
+
+                async def _reload_and_recover(reload_url: str) -> tuple[AskResponse | None, str | None]:
+                    with contextlib.suppress(Exception):
+                        await page.goto(
+                            reload_url,
+                            wait_until="domcontentloaded",
+                            timeout=max(1000, int(page_load_timeout_s * 1000)),
+                        )
+                    await self._first_visible(page, self.selectors.response_container, timeout_ms=3000)
+                    if on_poll is not None and (early_after := on_poll()) is not None:
+                        return (
+                            AskResponse(
+                                response=early_after.response,
+                                model=early_after.model or model,
+                                chat_url=early_after.chat_url or reload_url,
+                            ),
+                            None,
+                        )
+                    reloaded_latest = await read_new_response(page, self.selectors.response_container, before_count)
+                    return None, reloaded_latest
 
                 while time.monotonic() < deadline and (hard_deadline is None or time.monotonic() < hard_deadline):
                     await self._check_page_state(page, http_statuses)
+                    _notify_chat_url()
                     if on_poll is not None and (early := on_poll()) is not None:
                         return AskResponse(
                             response=early.response, model=early.model or model, chat_url=early.chat_url or page.url
@@ -756,6 +811,14 @@ class PlaywrightBackend(GeminiBackend):
                                 on_dom_activity()
                         if on_delta is not None:
                             on_delta(delta)
+                    elif not nudged:
+                        act_fp = await read_response_activity_fingerprint(page, before_count)
+                        if act_fp and act_fp != last_activity_fp:
+                            last_activity_fp = act_fp
+                            last_change = time.monotonic()
+                            deadline = last_change + timeout_s
+                            if on_dom_activity is not None:
+                                on_dom_activity()
 
                     generating = await self._any_visible_now(page, self.selectors.stop_button)
                     tool_active = await self._any_visible_now(page, self.selectors.tool_activity_indicator)
@@ -766,8 +829,33 @@ class PlaywrightBackend(GeminiBackend):
                         )
                     else:
                         card_visible = await self._any_visible_now(page, self.selectors.approval_card)
+                    if card_visible and not nudged:
+                        last_change = time.monotonic()
+                        deadline = last_change + timeout_s
+                        if on_dom_activity is not None:
+                            on_dom_activity()
                     busy = generating or tool_active or card_visible
-                    if on_poll is not None:
+                    if not busy and is_transient_ui_error(emitted):
+                        if stability.observe(emitted, busy=False, now=time.monotonic()):
+                            if not reloaded_once and (reload_u := _continuable_url()) is not None:
+                                reloaded_once = True
+                                early_r, reloaded_txt = await _reload_and_recover(reload_u)
+                                if early_r is not None:
+                                    return early_r
+                                if reloaded_txt and not is_transient_ui_error(reloaded_txt):
+                                    emitted = reloaded_txt
+                                    saw_response = True
+                                    stability.reset()
+                                    last_change = time.monotonic()
+                                    if not nudged:
+                                        deadline = last_change + timeout_s
+                                    continue
+                            raise GemdelegateError(
+                                "TRANSIENT_UI_ERROR",
+                                f"Gemini Web UI returned transient error: {emitted.strip()}",
+                                "retry with `gmd ask --continue`",
+                            )
+                    elif on_poll is not None:
                         if stability.observe(emitted, busy=busy, now=time.monotonic()):
                             if nudge_prompt and not nudged:
                                 pre_nudge_reply = emitted
@@ -808,12 +896,26 @@ class PlaywrightBackend(GeminiBackend):
                     reply_text = (emitted or pre_nudge_reply).strip()
                     return AskResponse(response=reply_text, model=model, chat_url=page.url)
 
+                _notify_chat_url()
+                hard_exceeded = hard_deadline is not None and time.monotonic() >= hard_deadline
+                if not hard_exceeded and not reloaded_once and (reload_u := _continuable_url()) is not None:
+                    reloaded_once = True
+                    early_r, reloaded_txt = await _reload_and_recover(reload_u)
+                    if early_r is not None:
+                        return early_r
+                    still_busy = (
+                        await self._any_visible_now(page, self.selectors.stop_button)
+                        or await self._any_visible_now(page, self.selectors.tool_activity_indicator)
+                    )
+                    if reloaded_txt and not is_transient_ui_error(reloaded_txt) and not still_busy:
+                        return AskResponse(response=reloaded_txt.strip(), model=model, chat_url=reload_u)
+
                 stop_btn = await self._first_visible(page, self.selectors.stop_button, timeout_ms=1000)
                 if stop_btn is not None:
                     with contextlib.suppress(Exception):
                         await stop_btn.click()
 
-                if hard_deadline is not None and time.monotonic() >= hard_deadline:
+                if hard_exceeded:
                     raise GemdelegateError(
                         "RESPONSE_TIMEOUT",
                         f"Gemini response exceeded hard ceiling max_task_duration_s={max_task_duration_s}s",
