@@ -48,5 +48,5 @@ extend-immutable-calls = ["typer.Option", "typer.Argument"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-q"
+addopts = "-q -m 'not live'"
 markers = ["live: requires a real running proxy and logged-in Gemini profile"]

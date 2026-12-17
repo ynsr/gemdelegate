@@ -13,8 +13,10 @@ from gemdelegate import config as cfg
 
 
 @pytest.fixture(autouse=True)
-def isolated_config(tmp_path, monkeypatch):
-    """Every test gets its own config/data/state dir; ambient env must not leak in."""
+def isolated_config(request, tmp_path, monkeypatch):
+    """Every non-live test gets its own config/data/state dir; ambient env must not leak in."""
+    if request.node.get_closest_marker("live") is not None:
+        return None
     monkeypatch.setenv("GEMDELEGATE_CONFIG_DIR", str(tmp_path / "cfg"))
     monkeypatch.setenv("GEMDELEGATE_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setenv("GEMDELEGATE_STATE_DIR", str(tmp_path / "state"))
