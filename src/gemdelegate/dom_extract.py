@@ -554,16 +554,36 @@ async def ensure_ui_mode(
     if pace_after_click_s > 0:
         await _sleep(pace_after_click_s)
     refresh_ms = max(400, len(selectors) * 80)
-    deadline = time.monotonic() + max(verify_timeout_s, 0.0)
-    while True:
-        if await is_mode_toggle_active(btn):
-            return True
-        refreshed = await first_visible(page, selectors, timeout_ms=refresh_ms)
-        if refreshed is not None and await is_mode_toggle_active(refreshed):
-            return True
-        if time.monotonic() >= deadline:
-            break
-        await asyncio.sleep(verify_poll_s)
+
+    async def _poll_active(target: Any) -> bool:
+        deadline = time.monotonic() + max(verify_timeout_s, 0.0)
+        while True:
+            if await is_mode_toggle_active(target):
+                return True
+            refreshed = await first_visible(page, selectors, timeout_ms=refresh_ms)
+            if refreshed is not None and await is_mode_toggle_active(refreshed):
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            await asyncio.sleep(verify_poll_s)
+
+    if await _poll_active(btn):
+        return True
+    # Fallback for occluded/Wayland windows where Playwright force=True succeeds
+    # without raising yet the browser compositor drops the pointer event.
+    js_target = await first_visible(page, selectors, timeout_ms=3000) or btn
+    if await is_mode_toggle_active(js_target):
+        return True
+    if hasattr(js_target, "evaluate") and await _locator_actionable_now(js_target):
+        with contextlib.suppress(Exception):
+            try:
+                await js_target.evaluate("el => el.click()", timeout=3000)
+            except TypeError:
+                await js_target.evaluate("el => el.click()")
+            if pace_after_click_s > 0:
+                await _sleep(pace_after_click_s)
+            if await _poll_active(js_target):
+                return True
     if required:
         raise GemdelegateError(
             "GATE_MISMATCH",

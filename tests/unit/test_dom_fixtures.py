@@ -945,3 +945,79 @@ def test_ensure_ui_mode_recovers_from_raf_stall_and_dom_replacement() -> None:
         is True
     )
     assert active_refreshed.clicks == 0
+
+    # 6. Occluded/Wayland force=True click returns without raising but does not activate ->
+    #    recovers via DOM JS el.click() fallback when still actionable.
+    class _NoOpForceToggle:
+        def __init__(self, *, actionable: bool = True) -> None:
+            self.active = False
+            self.actionable = actionable
+            self.calls: list[str] = []
+
+        async def is_visible(self) -> bool:
+            return self.actionable
+
+        async def is_enabled(self, *, timeout: int | None = None) -> bool:
+            return self.actionable
+
+        async def get_attribute(self, name: str, timeout: int = 250) -> str | None:
+            return "true" if (name == "aria-pressed" and self.active) else "false"
+
+        async def click(self, *, timeout: int = 5000, force: bool = False) -> None:
+            self.calls.append(f"force={force}")
+            if not force:
+                raise TimeoutError("waiting for element to be visible, enabled and stable")
+            # Simulate Wayland compositor dropping CDP pointer event silently
+
+        async def evaluate(self, script: str, *, timeout: int | None = None) -> None:
+            self.calls.append(f"eval({script})")
+            self.active = True
+
+    noop_force = _NoOpForceToggle()
+
+    async def _fv_noop_force(_page, _sels: tuple[str, ...], timeout_ms: int = 1000):
+        return noop_force
+
+    assert (
+        asyncio.run(
+            ensure_ui_mode(
+                object(),
+                "task",
+                task_selectors=("t",),
+                chat_selectors=("c",),
+                first_visible=_fv_noop_force,
+                required=True,
+                verify_timeout_s=0.02,
+                verify_poll_s=0.005,
+            )
+        )
+        is True
+    )
+    assert noop_force.calls == ["force=False", "force=True", "eval(el => el.click())"]
+
+    # 7. If toggle becomes disabled/hidden before JS fallback, do not JS-click -> GATE_MISMATCH
+    class _BecomesDisabledToggle(_NoOpForceToggle):
+        async def click(self, *, timeout: int = 5000, force: bool = False) -> None:
+            self.calls.append(f"force={force}")
+            self.actionable = False
+
+    disabled_after = _BecomesDisabledToggle()
+
+    async def _fv_disabled_after(_page, _sels: tuple[str, ...], timeout_ms: int = 1000):
+        return disabled_after
+
+    with pytest.raises(GemdelegateError) as exc_disabled:
+        asyncio.run(
+            ensure_ui_mode(
+                object(),
+                "task",
+                task_selectors=("t",),
+                chat_selectors=("c",),
+                first_visible=_fv_disabled_after,
+                required=True,
+                verify_timeout_s=0.02,
+                verify_poll_s=0.005,
+            )
+        )
+    assert exc_disabled.value.code == "GATE_MISMATCH"
+    assert disabled_after.calls == ["force=False"]
