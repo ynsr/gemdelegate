@@ -91,6 +91,13 @@ def _tail_stderr(stderr_file: Any) -> str:
         return ""
 
 
+_CDP_BACKGROUND_ARGS = [
+    "--disable-background-timer-throttling",
+    "--disable-backgrounding-occluded-windows",
+    "--disable-renderer-backgrounding",
+]
+
+
 def build_chromium_args(
     proxy_url: str,
     extra_args: list[str] | None = None,
@@ -100,7 +107,13 @@ def build_chromium_args(
     base = [a for a in BASE_LAUNCH_ARGS if password_store == "basic" or not a.startswith("--password-store=")]
     args = [f"--proxy-server={proxy_url}", *base]
     if remote_debugging_port is not None:
-        args.extend(["--remote-debugging-address=127.0.0.1", f"--remote-debugging-port={remote_debugging_port}"])
+        args.extend(
+            [
+                *_CDP_BACKGROUND_ARGS,
+                "--remote-debugging-address=127.0.0.1",
+                f"--remote-debugging-port={remote_debugging_port}",
+            ]
+        )
     if extra_args:
         args.extend(extra_args)
     return args

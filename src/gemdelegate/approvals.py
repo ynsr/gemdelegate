@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Literal, NamedTuple
 
 from .config import ApprovalMode, ApprovalsConfig, state_dir
+from .dom_extract import click_locator_resilient
 from .errors import GemdelegateError
 
 APPROVALS_AUDIT_FILENAME = "approvals_audit.jsonl"
@@ -354,5 +355,5 @@ async def handle_approval_card(
             f"matched approval button {decision.target_button!r} unavailable",
             "inspect headed browser and run `gmd profile resume <name>`",
         )
-    await target_btn.click()
+    await click_locator_resilient(target_btn, timeout_ms=5000, force_timeout_ms=3000)
     return True
