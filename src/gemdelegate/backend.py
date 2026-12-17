@@ -802,6 +802,8 @@ class PlaywrightBackend(GeminiBackend):
                             ),
                             None,
                         )
+                    if not _on_expected_chat():
+                        return None, None
                     reloaded_latest = await read_new_response(page, self.selectors.response_container, before_count)
                     return None, reloaded_latest
 
@@ -898,9 +900,8 @@ class PlaywrightBackend(GeminiBackend):
                                         model=model,
                                         chat_url=locked_chat_url or page.url,
                                     )
-                                before_count, _ = await snapshot_responses(page, self.selectors.response_container)
-                                before_activity_count = await snapshot_activity_containers(page)
-                                last_activity_fp = ""
+                                next_before_count, _ = await snapshot_responses(page, self.selectors.response_container)
+                                next_before_activity_count = await snapshot_activity_containers(page)
                                 await self._click_and_pace(nudge_composer)
                                 if not _on_expected_chat():
                                     stability.reset()
@@ -919,6 +920,9 @@ class PlaywrightBackend(GeminiBackend):
                                 else:
                                     await nudge_composer.press("Enter")
                                     await self._pace_after_click()
+                                before_count = next_before_count
+                                before_activity_count = next_before_activity_count
+                                last_activity_fp = ""
                                 nudged = True
                                 stability.reset()
                                 emitted = ""
