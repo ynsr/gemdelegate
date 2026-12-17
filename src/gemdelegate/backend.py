@@ -691,7 +691,8 @@ class PlaywrightBackend(GeminiBackend):
                 await self._verify_page_identity(page, profile_dir, forbidden_emails_sha256)
                 await self._handle_known_or_unknown_dialogs(page)
 
-                composer = await self._first_visible(page, self.selectors.composer, timeout_ms=10000)
+                composer_timeout_ms = min(30000, max(10000, int(page_load_timeout_s * 1000)))
+                composer = await self._first_visible(page, self.selectors.composer, timeout_ms=composer_timeout_ms)
                 if composer is None:
                     await self._check_page_state(page, http_statuses)
                     raise GemdelegateError(

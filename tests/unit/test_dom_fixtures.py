@@ -945,3 +945,179 @@ def test_ensure_ui_mode_recovers_from_raf_stall_and_dom_replacement() -> None:
         is True
     )
     assert active_refreshed.clicks == 0
+
+    # 6. Occluded/Wayland force=True click returns without raising but does not activate ->
+    #    recovers via DOM JS el.click() fallback when still actionable.
+    class _NoOpForceToggle:
+        def __init__(self, *, actionable: bool = True) -> None:
+            self.active = False
+            self.actionable = actionable
+            self.calls: list[str] = []
+
+        async def is_visible(self) -> bool:
+            return self.actionable
+
+        async def is_enabled(self, *, timeout: int | None = None) -> bool:
+            return self.actionable
+
+        async def get_attribute(self, name: str, timeout: int = 250) -> str | None:
+            return "true" if (name == "aria-pressed" and self.active) else "false"
+
+        async def click(self, *, timeout: int = 5000, force: bool = False) -> None:
+            self.calls.append(f"force={force}")
+            if not force:
+                raise TimeoutError("waiting for element to be visible, enabled and stable")
+            # Simulate Wayland compositor dropping CDP pointer event silently
+
+        async def evaluate(self, script: str, *, timeout: int | None = None) -> None:
+            self.calls.append(f"eval({script})")
+            self.active = True
+
+    noop_force = _NoOpForceToggle()
+
+    async def _fv_noop_force(_page, _sels: tuple[str, ...], timeout_ms: int = 1000):
+        return noop_force
+
+    assert (
+        asyncio.run(
+            ensure_ui_mode(
+                object(),
+                "task",
+                task_selectors=("t",),
+                chat_selectors=("c",),
+                first_visible=_fv_noop_force,
+                required=True,
+                verify_timeout_s=0.02,
+                verify_poll_s=0.005,
+            )
+        )
+        is True
+    )
+    assert noop_force.calls == ["force=False", "force=True", "eval(el => el.click())"]
+
+    # 7. If toggle becomes disabled/hidden before JS fallback, do not JS-click -> GATE_MISMATCH
+    class _BecomesDisabledToggle(_NoOpForceToggle):
+        async def click(self, *, timeout: int = 5000, force: bool = False) -> None:
+            self.calls.append(f"force={force}")
+            self.actionable = False
+
+    disabled_after = _BecomesDisabledToggle()
+
+    async def _fv_disabled_after(_page, _sels: tuple[str, ...], timeout_ms: int = 1000):
+        return disabled_after
+
+    with pytest.raises(GemdelegateError) as exc_disabled:
+        asyncio.run(
+            ensure_ui_mode(
+                object(),
+                "task",
+                task_selectors=("t",),
+                chat_selectors=("c",),
+                first_visible=_fv_disabled_after,
+                required=True,
+                verify_timeout_s=0.02,
+                verify_poll_s=0.005,
+            )
+        )
+    assert exc_disabled.value.code == "GATE_MISMATCH"
+    assert disabled_after.calls == ["force=False"]
+
+
+@pytest.mark.parametrize(
+    ("page_load_timeout_s", "expected_ms"),
+    [(5.0, 10000), (20.0, 20000), (120.0, 30000)],
+)
+def test_playwright_backend_composer_timeout_clamping(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    page_load_timeout_s: float,
+    expected_ms: int,
+) -> None:
+    import sys
+    import types
+
+    import gemdelegate.backend as be_mod
+    from gemdelegate.backend import PlaywrightBackend
+    from gemdelegate.browser_cdp import BrowserMetadata
+    from gemdelegate.errors import GemdelegateError
+
+    class _FakePage:
+        url = "https://gemini.google.com/app"
+
+        async def goto(self, *a: object, **kw: object) -> None:
+            return None
+
+        async def close(self) -> None:
+            return None
+
+    class _FakeBrowser:
+        async def close(self) -> None:
+            return None
+
+    class _FakeChromium:
+        executable_path = "/fake/chrome"
+
+        async def connect_over_cdp(self, ws_url: str) -> _FakeBrowser:
+            return _FakeBrowser()
+
+    class _FakePW:
+        chromium = _FakeChromium()
+
+        async def __aenter__(self) -> _FakePW:
+            return self
+
+        async def __aexit__(self, *a: object) -> None:
+            return None
+
+    fake_mod = types.ModuleType("playwright.async_api")
+    fake_mod.async_playwright = lambda: _FakePW()  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "playwright.async_api", fake_mod)
+    monkeypatch.setattr(
+        be_mod,
+        "ensure_cdp_browser",
+        lambda pdir, **kw: BrowserMetadata(
+            pid=1, ws_url="ws://127.0.0.1:9222/1", proxy_url="socks5://127.0.0.1:1", timezone="UTC"
+        ),
+    )
+
+    be = PlaywrightBackend()
+    fake_page = _FakePage()
+    recorded_timeouts: list[int] = []
+
+    async def _fake_acquire(browser: Any, tz: str, *, webrtc_js_patch: bool = False, reuse_tab: bool = True) -> Any:
+        return fake_page, not reuse_tab
+
+    async def _fake_noop(*a: object, **kw: object) -> str:
+        return "side@example.com"
+
+    async def _fake_first_visible(page: Any, selectors: tuple[str, ...], timeout_ms: int = 3000) -> Any:
+        if selectors == be.selectors.composer:
+            recorded_timeouts.append(timeout_ms)
+        return None
+
+    monkeypatch.setattr(be, "_acquire_page", _fake_acquire)
+    monkeypatch.setattr(be, "_check_page_state", _fake_noop)
+    monkeypatch.setattr(be, "_verify_page_identity", _fake_noop)
+    monkeypatch.setattr(be, "_handle_known_or_unknown_dialogs", _fake_noop)
+    monkeypatch.setattr(be, "_first_visible", _fake_first_visible)
+
+    with pytest.raises(GemdelegateError) as exc_info:
+        asyncio.run(
+            be.ask(
+                prompt="hello",
+                profile_dir=tmp_path,
+                proxy_url="socks5://127.0.0.1:1",
+                timezone="UTC",
+                model=None,
+                chat_url=None,
+                timeout_s=5.0,
+                poll_interval_ms=5,
+                settle_ms=0,
+                headed=True,
+                max_concurrency=1,
+                keep_alive=True,
+                page_load_timeout_s=page_load_timeout_s,
+            )
+        )
+    assert exc_info.value.code == "UI_SELECTOR_FAILED"
+    assert recorded_timeouts == [expected_ms]
