@@ -325,6 +325,7 @@ def ensure_cdp_browser(
     max_concurrency: int = 1,
     drain_timeout_s: float = 10.0,
     password_store: str = "basic",
+    profile_name: str = "",
 ) -> BrowserMetadata:
     redacted_proxy = redact_proxy_url(proxy_url)
     with browser_lock(profile_dir):
@@ -337,9 +338,10 @@ def ensure_cdp_browser(
             and is_cdp_endpoint_alive(meta.ws_url)
         ):
             if has_stale_launch_flags(meta, extra_args=extra_args, password_store=password_store):
+                display_name = profile_name or profile_dir.name
                 print(
-                    f"warning: managed Chrome for {profile_dir.name!r} (pid={meta.pid}) was started with "
-                    f"older launch flags; run `gmd browser stop --profile {profile_dir.name}` when convenient",
+                    f"warning: managed Chrome for {display_name!r} (pid={meta.pid}) was started with "
+                    f"older launch flags; run `gmd browser stop --profile {display_name}` when convenient",
                     file=sys.stderr,
                 )
             return meta

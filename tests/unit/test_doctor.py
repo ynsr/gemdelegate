@@ -217,6 +217,31 @@ def test_doctor_browser_flags_check_warns_on_stale_running_browser(tmp_path: Pat
     chk_stale = _check_browser_flags(cfg)
     assert chk_stale["status"] == "warn"
     assert "work" in chk_stale["detail"]
+    assert "--profile work" in chk_stale["hint"]
+
+    # Two stale profiles -> hint suggests --all
+    cfg_multi = Config(
+        profiles={
+            "work": ProfileConfig(type="paid", password_store="basic"),
+            "personal": ProfileConfig(type="free", password_store="basic"),
+        }
+    )
+    pdir2 = resolve_profile_dir("personal", cfg_multi.profiles["personal"])
+    ensure_profile_dir(pdir2)
+    write_browser_metadata(
+        pdir2,
+        BrowserMetadata(
+            pid=os.getpid(),
+            ws_url="ws://127.0.0.1:9223/devtools/browser/2",
+            proxy_url="socks5://127.0.0.1:1080",
+            timezone="UTC",
+            headed=True,
+            launch_flags_hash="",
+        ),
+    )
+    chk_multi = _check_browser_flags(cfg_multi)
+    assert chk_multi["status"] == "warn"
+    assert "--all" in chk_multi["hint"]
 
     # Running browser with matching launch_flags_hash -> pass
     write_browser_metadata(

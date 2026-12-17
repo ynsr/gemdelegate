@@ -29,6 +29,7 @@ from .dom_extract import (
     prepare_composer_prompt,
     read_composer_text,
     read_new_response,
+    read_page_visibility_state,
     read_response_activity_fingerprint,
     snapshot_activity_containers,
     snapshot_responses,
@@ -136,6 +137,7 @@ class GeminiBackend(ABC):
         password_store: str = "basic", headed: bool = True, keep_alive: bool = True,
         webrtc_js_patch: bool = False,
         page_load_timeout_s: float = 120.0,
+        profile_name: str = "",
     ) -> bool: ...
 
     last_page_lang: str | None = None
@@ -234,6 +236,7 @@ class FakeBackend(GeminiBackend):
         password_store: str = "basic", headed: bool = True, keep_alive: bool = True,
         webrtc_js_patch: bool = False,
         page_load_timeout_s: float = 120.0,
+        profile_name: str = "",
     ) -> bool:
         self.last_page_lang = self.page_lang
         return self.authenticated
@@ -309,7 +312,7 @@ class PlaywrightBackend(GeminiBackend):
             await self._pace_after_click()
             return
         await self._click_and_pace(send_btn)
-        target = expected_text.strip()
+        target = expected_text.replace("\r\n", "\n").replace("\r", "\n").strip()
         if not target:
             return
         if await read_composer_text(composer) != target:
@@ -329,11 +332,9 @@ class PlaywrightBackend(GeminiBackend):
             parts.append(f"url={self._redact_url(raw_url)}")
         if waited_s is not None:
             parts.append(f"waited={waited_s:.1f}s")
-        if hasattr(page, "evaluate"):
-            with contextlib.suppress(Exception):
-                vis_state = await page.evaluate("() => document.visibilityState")
-                if isinstance(vis_state, str) and vis_state:
-                    parts.append(f"visibility={vis_state}")
+        vis_state = await read_page_visibility_state(page)
+        if vis_state:
+            parts.append(f"visibility={vis_state}")
         return f" ({', '.join(parts)})" if parts else ""
 
     async def _input_prompt(self, page: Any, composer: Any, text: str) -> None:
@@ -711,6 +712,7 @@ class PlaywrightBackend(GeminiBackend):
                 profile_dir, proxy_url=proxy_url, timezone=timezone, headed=headed,
                 browser_binary=exe, extra_args=extra_args,
                 max_concurrency=max_concurrency, password_store=password_store,
+                profile_name=profile_name,
             )
             browser = await p.chromium.connect_over_cdp(meta.ws_url)
             resp_handler: Callable[[Any], None] | None = None
@@ -1055,6 +1057,7 @@ class PlaywrightBackend(GeminiBackend):
         password_store: str = "basic", headed: bool = True, keep_alive: bool = True,
         webrtc_js_patch: bool = False,
         page_load_timeout_s: float = 120.0,
+        profile_name: str = "",
     ) -> bool:
         from playwright.async_api import async_playwright
 
@@ -1065,6 +1068,7 @@ class PlaywrightBackend(GeminiBackend):
                 profile_dir, proxy_url=proxy_url, timezone=timezone, headed=headed,
                 browser_binary=exe, extra_args=extra_args,
                 max_concurrency=max_concurrency, password_store=password_store,
+                profile_name=profile_name,
             )
             browser = await p.chromium.connect_over_cdp(meta.ws_url)
             reuse_tab = keep_alive and max_concurrency <= 1

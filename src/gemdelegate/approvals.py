@@ -357,10 +357,23 @@ async def handle_approval_card(
         )
     await click_locator_resilient(target_btn, timeout_ms=5000, force_timeout_ms=3000)
     if hasattr(target_btn, "evaluate"):
-        await sleep_fn(0.15)
-        card_still_visible = False
-        with contextlib.suppress(Exception):
-            card_still_visible = bool(await card_loc.is_visible())
-        if card_still_visible and not await _is_card_resolved_disabled(card_loc):
+        step_s = max(poll_interval_ms, 10) / 1000.0
+        waited_s = 0.0
+        fallback_wait_s = 1.0
+        card_still_unresolved = False
+        while True:
+            wait_step = min(step_s, max(0.0, fallback_wait_s - waited_s))
+            if wait_step <= 0.0:
+                break
+            await sleep_fn(wait_step)
+            waited_s += wait_step
+            card_still_visible = False
+            with contextlib.suppress(Exception):
+                card_still_visible = bool(await card_loc.is_visible())
+            if not card_still_visible or await _is_card_resolved_disabled(card_loc):
+                card_still_unresolved = False
+                break
+            card_still_unresolved = True
+        if card_still_unresolved:
             await try_js_click_if_actionable(target_btn, timeout_ms=3000)
     return True

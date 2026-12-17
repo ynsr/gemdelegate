@@ -368,13 +368,23 @@ async def read_composer_text(composer: Any) -> str:
         with contextlib.suppress(Exception):
             raw = await composer.inner_text()
             if isinstance(raw, str):
-                text = raw.strip()
+                text = raw.replace("\r\n", "\n").replace("\r", "\n").strip()
     if not text and hasattr(composer, "input_value"):
         with contextlib.suppress(Exception):
             raw = await composer.input_value()
             if isinstance(raw, str):
-                text = raw.strip()
+                text = raw.replace("\r\n", "\n").replace("\r", "\n").strip()
     return text
+
+
+async def read_page_visibility_state(page: Any) -> str:
+    """Return document.visibilityState if available on page, else empty string."""
+    if hasattr(page, "evaluate"):
+        with contextlib.suppress(Exception):
+            vis_state = await page.evaluate("() => document.visibilityState")
+            if isinstance(vis_state, str) and vis_state:
+                return vis_state
+    return ""
 
 
 async def prepare_composer_prompt(
@@ -387,7 +397,7 @@ async def prepare_composer_prompt(
 ) -> str:
     """Check existing composer text: insert if empty, reuse if identical, replace if different."""
     existing = await read_composer_text(composer)
-    target = prompt.strip()
+    target = prompt.replace("\r\n", "\n").replace("\r", "\n").strip()
     if not existing:
         await click_and_pace(composer)
         await input_prompt(page, composer, prompt)
@@ -597,11 +607,9 @@ async def ensure_ui_mode(
         aria_pressed = await _get_attr_fast(js_target, "aria-pressed")
         if aria_pressed is not None:
             diag_parts.append(f"aria-pressed={aria_pressed!r}")
-        if hasattr(page, "evaluate"):
-            with contextlib.suppress(Exception):
-                vis_state = await page.evaluate("() => document.visibilityState")
-                if isinstance(vis_state, str) and vis_state:
-                    diag_parts.append(f"visibility={vis_state}")
+        vis_state = await read_page_visibility_state(page)
+        if vis_state:
+            diag_parts.append(f"visibility={vis_state}")
         diag_suffix = f" ({', '.join(diag_parts)})" if diag_parts else ""
         raise GemdelegateError(
             "GATE_MISMATCH",

@@ -96,6 +96,7 @@ def _check_chromium(picked: tuple[str, ProfileConfig] | None) -> dict[str, Any]:
 
 def _check_browser_flags(cfg: Config) -> dict[str, Any]:
     stale: list[str] = []
+    stale_names: list[str] = []
     running = 0
     for name, prof in cfg.profiles.items():
         pdir = resolve_profile_dir(name, prof)
@@ -105,12 +106,18 @@ def _check_browser_flags(cfg: Config) -> dict[str, Any]:
         running += 1
         if has_stale_launch_flags(meta, extra_args=prof.extra_args, password_store=prof.password_store):
             stale.append(f"{name} (pid={meta.pid})")
+            stale_names.append(name)
     if stale:
+        stop_cmd = (
+            f"gmd browser stop --profile {stale_names[0]}"
+            if len(stale_names) == 1
+            else "gmd browser stop --all"
+        )
         return _make_check(
             "browser_flags",
             "warn",
             f"running browser(s) using outdated launch flags: {', '.join(stale)}",
-            hint="run `gmd browser stop` when convenient so Chrome restarts with current launch flags",
+            hint=f"run `{stop_cmd}` when convenient so Chrome restarts with current launch flags",
         )
     if running == 0:
         return _make_check("browser_flags", "pass", "no running managed browser")
@@ -332,6 +339,7 @@ def run_doctor(
                     keep_alive=cfg.browser.keep_alive,
                     webrtc_js_patch=cfg.browser.webrtc_js_patch,
                     page_load_timeout_s=float(cfg.limits.page_load_timeout_s),
+                    profile_name=prof_name,
                 )
             )
             checks.append(

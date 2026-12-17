@@ -2004,6 +2004,13 @@ def test_submit_prompt_js_and_enter_fallback_on_noop_send_click() -> None:
     assert btn2.calls == ["click(force=False)", "eval(el => el.click())"]
     assert comp2.pressed == ["Enter"]
 
+    # 3. CRLF in expected_text still matches Chromium LF-normalized inner_text()
+    comp3 = _Composer("line1\nline2")
+    btn3 = _SendBtn(comp3, clear_on_js=True)
+    asyncio.run(be._submit_prompt(comp3, btn3, "line1\r\nline2\r\n"))
+    assert btn3.calls == ["click(force=False)", "eval(el => el.click())"]
+    assert comp3.pressed == []
+
 
 def test_select_model_js_fallback_and_dump_dom_on_gate_mismatch(monkeypatch, tmp_path: Path, capsys) -> None:
     import os
@@ -2035,9 +2042,12 @@ def test_select_model_js_fallback_and_dump_dom_on_gate_mismatch(monkeypatch, tmp
         headed=True,
         browser_binary="/usr/bin/chrome",
         extra_args=[],
+        profile_name="work",
     )
     assert reused.pid == os.getpid()
-    assert "older launch flags" in capsys.readouterr().err
+    err_out = capsys.readouterr().err
+    assert "older launch flags" in err_out
+    assert "--profile work" in err_out
     assert compute_launch_flags_hash(extra_args=["--foo"]) != compute_launch_flags_hash(extra_args=[])
 
     # 2. _select_model retries picker button and chosen item with JS el.click() when click is a no-op

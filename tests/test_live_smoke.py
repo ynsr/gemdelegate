@@ -17,12 +17,12 @@ import pytest
 
 from gemdelegate.backend import GEMINI_APP_URL, PlaywrightBackend
 from gemdelegate.browser_cdp import has_stale_launch_flags, is_cdp_endpoint_alive
-from gemdelegate.config import load_config, resolve_profile_dir
+from gemdelegate.config import ProfileConfig, load_config, resolve_profile_dir
 from gemdelegate.dom_extract import ensure_ui_mode
 from gemdelegate.locking import read_browser_metadata
 
 
-def _pick_live_profile() -> tuple[str, object]:
+def _pick_live_profile() -> tuple[str, ProfileConfig]:
     cfg = load_config()
     override = os.environ.get("GEMDELEGATE_LIVE_PROFILE", "").strip()
     if override:
@@ -44,15 +44,15 @@ def test_live_gemini_ui_smoke() -> None:
 
     cfg = load_config()
     prof_name, prof = _pick_live_profile()
-    pdir = resolve_profile_dir(prof_name, prof)  # type: ignore[arg-type]
+    pdir = resolve_profile_dir(prof_name, prof)
     meta = read_browser_metadata(pdir)
     if meta is None or not is_cdp_endpoint_alive(meta.ws_url):
         pytest.skip(f"no live managed CDP browser running for profile {prof_name!r}")
 
     stale = has_stale_launch_flags(
         meta,
-        extra_args=getattr(prof, "extra_args", []),
-        password_store=getattr(prof, "password_store", "basic"),
+        extra_args=prof.extra_args,
+        password_store=prof.password_store,
     )
     if stale:
         print(
