@@ -1717,3 +1717,235 @@ def test_backend_reload_recovery_and_dom_activity_liveness(monkeypatch, tmp_path
     )
     assert res3.response == "done"
     assert len(dom_touches) >= 2
+
+
+def test_ask_locks_chat_url_and_never_nudges_wrong_session(monkeypatch, tmp_path):
+    """Switching the monitored tab to an older chat must never nudge it, overwrite chat_url, or stop it."""
+    import types
+
+    import gemdelegate.backend as backend_mod
+    from gemdelegate.locking import BrowserMetadata
+
+    be = backend_mod.PlaywrightBackend()
+    monkeypatch.setattr(backend_mod, "resolve_browser_binary", lambda *_a, **_kw: "/usr/bin/chrome")
+    monkeypatch.setattr(
+        backend_mod,
+        "ensure_cdp_browser",
+        lambda *_a, **_kw: BrowserMetadata(
+            pid=9999,
+            ws_url="ws://127.0.0.1:9222/devtools/browser/1",
+            proxy_url="socks5://127.0.0.1:1080",
+            timezone="UTC",
+            headed=True,
+        ),
+    )
+
+    async def _noop(*_a, **_kw):
+        return None
+
+    async def _snap(*_a, **_kw):
+        return 0, ""
+
+    async def _snap_act(*_a, **_kw):
+        return 0
+
+    async def _ensure_mode(*_a, **_kw):
+        return True
+
+    async def _false(*_a, **_kw):
+        return False
+
+    monkeypatch.setattr(be, "_check_page_state", _noop)
+    monkeypatch.setattr(be, "_verify_page_identity", _noop)
+    monkeypatch.setattr(be, "_handle_known_or_unknown_dialogs", _false)
+    monkeypatch.setattr(backend_mod, "ensure_ui_mode", _ensure_mode)
+    monkeypatch.setattr(backend_mod, "snapshot_responses", _snap)
+    monkeypatch.setattr(backend_mod, "snapshot_activity_containers", _snap_act)
+    monkeypatch.setattr(
+        backend_mod,
+        "read_response_activity_fingerprint",
+        lambda *_a, **_kw: asyncio.sleep(0, result=""),
+    )
+
+    typed_prompts: list[tuple[str, str]] = []
+    stop_clicks: list[str] = []
+    goto_urls: list[str] = []
+    notified_urls: list[str] = []
+
+    class _FakeLoc:
+        def __init__(self, sel: str, visible: bool = True) -> None:
+            self._sel = sel
+            self._visible = visible
+            self.first = self
+
+        async def wait_for(self, **_kw) -> None:
+            if not self._visible:
+                raise RuntimeError("hidden")
+
+        async def is_visible(self) -> bool:
+            return self._visible
+
+        async def is_enabled(self) -> bool:
+            return True
+
+        async def click(self, **_kw) -> None:
+            if "stop" in self._sel.lower():
+                stop_clicks.append(page.url)
+            elif "send" in self._sel.lower() and page.url == "https://gemini.google.com/app":
+                page.url = "https://gemini.google.com/app/new-session-1"
+
+        async def fill(self, text: str) -> None:
+            typed_prompts.append((page.url, text))
+
+        async def press(self, _key: str) -> None:
+            return None
+
+        async def inner_text(self) -> str:
+            return ""
+
+        async def count(self) -> int:
+            return 1 if self._visible else 0
+
+        def nth(self, _i: int):
+            return self
+
+    class _FakeKeyboard:
+        async def insert_text(self, text: str) -> None:
+            typed_prompts.append((page.url, text))
+
+    class _FakePage:
+        url = "https://gemini.google.com/app"
+        _gmd_tz_override = "UTC"
+        keyboard = _FakeKeyboard()
+
+        def on(self, _evt: str, _fn) -> None:
+            return None
+
+        def remove_listener(self, _evt: str, _fn) -> None:
+            return None
+
+        async def goto(self, url: str, **_kw) -> None:
+            goto_urls.append(url)
+            self.url = url
+
+        def locator(self, sel: str):
+            is_ctrl = "contenteditable" in sel or "textarea" in sel or "send" in sel.lower() or "stop" in sel.lower()
+            return _FakeLoc(sel, visible=is_ctrl)
+
+        async def bring_to_front(self) -> None:
+            return None
+
+    page = _FakePage()
+
+    class _FakeBrowser:
+        contexts = [types.SimpleNamespace(pages=[page])]
+
+        async def close(self) -> None:
+            return None
+
+    class _FakePW:
+        chromium = types.SimpleNamespace(
+            executable_path="/usr/bin/chrome",
+            connect_over_cdp=lambda _ws: asyncio.sleep(0, result=_FakeBrowser()),
+        )
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    monkeypatch.setitem(
+        __import__("sys").modules,
+        "playwright.async_api",
+        types.SimpleNamespace(async_playwright=lambda: _FakePW()),
+    )
+
+    async def _fake_read_new(p, _sels, _before):
+        if p.url == "https://gemini.google.com/app/old-session-99":
+            return "Older completed response from another session"
+        return None
+
+    monkeypatch.setattr(backend_mod, "read_new_response", _fake_read_new)
+
+    # 1. User switches tab to older idle session while new session is running; MCP finishes cleanly.
+    polls = {"n": 0}
+
+    def _on_poll():
+        polls["n"] += 1
+        if polls["n"] == 2:
+            # User switches to an older session right after new-session-1 is locked
+            page.url = "https://gemini.google.com/app/old-session-99"
+        if polls["n"] >= 6:
+            return backend_mod.AskResponse(response="MCP done", model=None, chat_url="")
+        return None
+
+    res = asyncio.run(
+        be.ask(
+            prompt="initial task prompt",
+            profile_dir=tmp_path,
+            proxy_url="socks5://127.0.0.1:1080",
+            timezone="UTC",
+            model=None,
+            chat_url=None,
+            timeout_s=0.5,
+            poll_interval_ms=10,
+            settle_ms=10,
+            headed=True,
+            max_concurrency=1,
+            on_poll=_on_poll,
+            on_chat_url=notified_urls.append,
+            nudge_prompt="Please call @Gembridge gmd__report_task_done for task_id '19e55f8b44ce56cd' now.",
+            nudge_wait_s=0.2,
+        )
+    )
+    assert res.response == "MCP done"
+    assert res.chat_url == "https://gemini.google.com/app/new-session-1"
+    assert notified_urls == ["https://gemini.google.com/app/new-session-1"]
+    assert all("report_task_done" not in txt for _, txt in typed_prompts)
+
+    # 2. If the task times out while the user is still viewing the older session,
+    #    reload recovery targets the locked new session (never the older session),
+    #    and stop_button is not clicked on the older session.
+    typed_prompts.clear()
+    stop_clicks.clear()
+    goto_urls.clear()
+    page.url = "https://gemini.google.com/app"
+
+    async def _stay_on_old(url: str, **_kw) -> None:
+        goto_urls.append(url)
+        # Simulate reload failing to switch away from the older session
+        page.url = "https://gemini.google.com/app/old-session-99"
+
+    monkeypatch.setattr(page, "goto", _stay_on_old)
+    t_polls = {"n": 0}
+
+    def _on_poll_timeout():
+        t_polls["n"] += 1
+        if t_polls["n"] == 2:
+            page.url = "https://gemini.google.com/app/old-session-99"
+        return None
+
+    with pytest.raises(GemdelegateError) as exc_to:
+        asyncio.run(
+            be.ask(
+                prompt="initial task prompt",
+                profile_dir=tmp_path,
+                proxy_url="socks5://127.0.0.1:1080",
+                timezone="UTC",
+                model=None,
+                chat_url=None,
+                timeout_s=0.06,
+                poll_interval_ms=10,
+                settle_ms=10,
+                headed=True,
+                max_concurrency=1,
+                on_poll=_on_poll_timeout,
+                nudge_prompt="Please call @Gembridge gmd__report_task_done",
+                nudge_wait_s=0.05,
+            )
+        )
+    assert exc_to.value.code == "RESPONSE_TIMEOUT"
+    assert goto_urls == ["https://gemini.google.com/app/new-session-1"]
+    assert stop_clicks == []
+    assert all("report_task_done" not in txt for _, txt in typed_prompts)

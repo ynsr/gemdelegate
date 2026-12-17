@@ -748,27 +748,42 @@ class PlaywrightBackend(GeminiBackend):
                 pre_nudge_reply = ""
                 last_change = started_at
                 last_activity_fp = ""
+                locked_chat_url: str | None = (
+                    chat_url.strip() if (chat_url and is_continuable_chat_url(chat_url)) else None
+                )
                 last_notified_url = ""
                 saw_response = False
                 nudged = False
                 reloaded_once = False
                 stability = ReplyStability()
 
+                def _norm_url(raw_u: str) -> str:
+                    return raw_u.strip().rstrip("/")
+
                 def _continuable_url() -> str | None:
+                    if locked_chat_url is not None:
+                        return locked_chat_url
                     raw_u = str(getattr(page, "url", ""))
                     if is_continuable_chat_url(raw_u) and (
-                        chat_url is not None or raw_u.rstrip("/") != initial_page_url
+                        chat_url is not None or _norm_url(raw_u) != initial_page_url
                     ):
                         return raw_u
                     return None
 
                 def _notify_chat_url() -> None:
-                    nonlocal last_notified_url
+                    nonlocal last_notified_url, locked_chat_url
                     cur_u = _continuable_url()
+                    if cur_u and locked_chat_url is None:
+                        locked_chat_url = cur_u
                     if cur_u and cur_u != last_notified_url:
                         last_notified_url = cur_u
                         if on_chat_url is not None:
                             on_chat_url(cur_u)
+
+                def _on_expected_chat() -> bool:
+                    if locked_chat_url is None:
+                        return True
+                    return _norm_url(str(getattr(page, "url", ""))) == _norm_url(locked_chat_url)
 
                 async def _reload_and_recover(reload_url: str) -> tuple[AskResponse | None, str | None]:
                     with contextlib.suppress(Exception):
@@ -795,10 +810,16 @@ class PlaywrightBackend(GeminiBackend):
                     _notify_chat_url()
                     if on_poll is not None and (early := on_poll()) is not None:
                         return AskResponse(
-                            response=early.response, model=early.model or model, chat_url=early.chat_url or page.url
+                            response=early.response,
+                            model=early.model or model,
+                            chat_url=early.chat_url or locked_chat_url or page.url,
                         )
                     if on_activity_check is not None and on_activity_check() and not nudged:
                         deadline = time.monotonic() + timeout_s
+                    if not _on_expected_chat():
+                        stability.reset()
+                        await asyncio.sleep(poll_interval_ms / 1000.0)
+                        continue
                     latest = await read_new_response(page, self.selectors.response_container, before_count)
                     current_text = ""
                     if latest is not None:
@@ -867,18 +888,32 @@ class PlaywrightBackend(GeminiBackend):
                                 nudge_composer = await self._first_visible(
                                     page, self.selectors.composer, timeout_ms=5000
                                 )
+                                if not _on_expected_chat():
+                                    stability.reset()
+                                    await asyncio.sleep(poll_interval_ms / 1000.0)
+                                    continue
                                 if nudge_composer is None:
                                     return AskResponse(
-                                        response=pre_nudge_reply.strip(), model=model, chat_url=page.url
+                                        response=pre_nudge_reply.strip(),
+                                        model=model,
+                                        chat_url=locked_chat_url or page.url,
                                     )
                                 before_count, _ = await snapshot_responses(page, self.selectors.response_container)
                                 before_activity_count = await snapshot_activity_containers(page)
                                 last_activity_fp = ""
                                 await self._click_and_pace(nudge_composer)
+                                if not _on_expected_chat():
+                                    stability.reset()
+                                    await asyncio.sleep(poll_interval_ms / 1000.0)
+                                    continue
                                 await self._input_prompt(page, nudge_composer, nudge_prompt)
                                 nudge_send = await self._first_visible(
                                     page, self.selectors.send_button, timeout_ms=3000
                                 )
+                                if not _on_expected_chat():
+                                    stability.reset()
+                                    await asyncio.sleep(poll_interval_ms / 1000.0)
+                                    continue
                                 if nudge_send is not None:
                                     await self._click_and_pace(nudge_send)
                                 else:
@@ -892,16 +927,20 @@ class PlaywrightBackend(GeminiBackend):
                                 deadline = time.monotonic() + max(nudge_wait_s, 0.0)
                             else:
                                 reply_text = (emitted or pre_nudge_reply).strip()
-                                return AskResponse(response=reply_text, model=model, chat_url=page.url)
+                                return AskResponse(
+                                    response=reply_text, model=model, chat_url=locked_chat_url or page.url
+                                )
                     elif busy:
                         last_change = time.monotonic()
                     elif saw_response and (time.monotonic() - last_change) * 1000 >= settle_ms:
-                        return AskResponse(response=emitted.strip(), model=model, chat_url=page.url)
+                        return AskResponse(
+                            response=emitted.strip(), model=model, chat_url=locked_chat_url or page.url
+                        )
                     await asyncio.sleep(poll_interval_ms / 1000.0)
 
                 if nudged:
                     reply_text = (emitted or pre_nudge_reply).strip()
-                    return AskResponse(response=reply_text, model=model, chat_url=page.url)
+                    return AskResponse(response=reply_text, model=model, chat_url=locked_chat_url or page.url)
 
                 _notify_chat_url()
                 hard_exceeded = hard_deadline is not None and time.monotonic() >= hard_deadline
@@ -925,12 +964,13 @@ class PlaywrightBackend(GeminiBackend):
                             on_delta(reloaded_txt[len(emitted) :])
                         return AskResponse(response=reloaded_txt.strip(), model=model, chat_url=reload_u)
 
-                stop_btn = await self._first_visible(page, self.selectors.stop_button, timeout_ms=1000)
-                if stop_btn is not None:
-                    with contextlib.suppress(Exception):
-                        await click_locator_resilient(
-                            stop_btn, timeout_ms=2000, force_timeout_ms=2000, allow_js_fallback=True
-                        )
+                if _on_expected_chat():
+                    stop_btn = await self._first_visible(page, self.selectors.stop_button, timeout_ms=1000)
+                    if stop_btn is not None:
+                        with contextlib.suppress(Exception):
+                            await click_locator_resilient(
+                                stop_btn, timeout_ms=2000, force_timeout_ms=2000, allow_js_fallback=True
+                            )
 
                 if hard_exceeded:
                     raise GemdelegateError(

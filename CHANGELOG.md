@@ -13,3 +13,4 @@
 - Harden Gemini Web UI startup (2m load, tab/composer reuse, 1-2s delay), drop pull mode, add Chat mode, 15m progress watchdog, and worker skill [7]
 - Drop bundled `gemini-web-worker` skill and `mcp.worker_skill_path`; append remote GemBridge workspace & batch-mode efficiency rule to initial inline prompts, add DOM tool-activity liveness, `chat_url` reload recovery on timeout/transient UI error, early session persistence, and default `--continue` transient retry [9]
 - Harden Gemini UI mode toggle and locator clicks against occluded/Wayland `requestAnimationFrame` stability stalls and Angular hydration DOM replacement, and disable background window throttling on managed CDP Chrome launches [11]
+- Lock `PlaywrightBackend.ask()` to the session's assigned `chat_url` during polling, nudging, approval handling, stop-button clicks, and timeout reload recovery so switching the browser tab to an older chat never sends nudges or overwrites the saved session
