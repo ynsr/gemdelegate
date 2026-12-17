@@ -575,11 +575,14 @@ async def ensure_ui_mode(
     if await is_mode_toggle_active(js_target):
         return True
     if hasattr(js_target, "evaluate") and await _locator_actionable_now(js_target):
+        js_clicked = False
         with contextlib.suppress(Exception):
             try:
                 await js_target.evaluate("el => el.click()", timeout=3000)
             except TypeError:
                 await js_target.evaluate("el => el.click()")
+            js_clicked = True
+        if js_clicked:
             if pace_after_click_s > 0:
                 await _sleep(pace_after_click_s)
             if await _poll_active(js_target):
