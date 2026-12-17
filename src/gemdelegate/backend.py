@@ -928,7 +928,9 @@ class PlaywrightBackend(GeminiBackend):
                 stop_btn = await self._first_visible(page, self.selectors.stop_button, timeout_ms=1000)
                 if stop_btn is not None:
                     with contextlib.suppress(Exception):
-                        await stop_btn.click()
+                        await click_locator_resilient(
+                            stop_btn, timeout_ms=2000, force_timeout_ms=2000, allow_js_fallback=True
+                        )
 
                 if hard_exceeded:
                     raise GemdelegateError(

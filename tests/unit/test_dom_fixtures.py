@@ -701,6 +701,64 @@ def test_click_locator_resilient_fallbacks_and_guards() -> None:
         asyncio.run(click_locator_resilient(b_disabled, allow_js_fallback=True))
     assert b_disabled.calls == ["click(force=False,timeout=5000)"]
 
+    # 4. Pointer-event interception by modal/overlay -> never force-clicks or JS-clicks
+    class _InterceptedButton(_OccludedButton):
+        async def click(self, *, timeout: int = 5000, force: bool = False) -> None:
+            self.calls.append(f"click(force={force},timeout={timeout})")
+            raise TimeoutError(
+                "Locator.click: Timeout 5000ms exceeded. <div class='cdk-overlay-backdrop'> intercepts pointer events"
+            )
+
+    b_intercepted = _InterceptedButton()
+    with pytest.raises(TimeoutError, match="intercepts pointer events"):
+        asyncio.run(click_locator_resilient(b_intercepted, allow_js_fallback=True))
+    assert b_intercepted.calls == ["click(force=False,timeout=5000)"]
+
+    # 5. allow_js_fallback=False skips evaluate() and chains force error from first error
+    b_no_js = _OccludedButton(fail_force=True)
+    with pytest.raises(TimeoutError, match="force click failed") as exc_no_js:
+        asyncio.run(click_locator_resilient(b_no_js, timeout_ms=5000, force_timeout_ms=3000, allow_js_fallback=False))
+    assert b_no_js.calls == ["click(force=False,timeout=5000)", "click(force=True,timeout=3000)"]
+    assert exc_no_js.value.__cause__ is not None
+    assert exc_no_js.value.__cause__ is not exc_no_js.value
+
+    # 6. Explicit timeout forwarding to is_enabled() and evaluate()
+    class _TimeoutAwareButton:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        async def is_visible(self) -> bool:
+            return True
+
+        async def is_enabled(self, *, timeout: int | None = None) -> bool:
+            self.calls.append(f"is_enabled(timeout={timeout})")
+            return True
+
+        async def click(self, *, timeout: int = 5000, force: bool = False) -> None:
+            self.calls.append(f"click(force={force},timeout={timeout})")
+            raise TimeoutError("click stalled")
+
+        async def evaluate(self, script: str, *, timeout: int | None = None) -> None:
+            self.calls.append(f"eval({script},timeout={timeout})")
+
+    b_ta = _TimeoutAwareButton()
+    asyncio.run(click_locator_resilient(b_ta, timeout_ms=4000, force_timeout_ms=1500, allow_js_fallback=True))
+    assert b_ta.calls == [
+        "click(force=False,timeout=4000)",
+        "is_enabled(timeout=500)",
+        "click(force=True,timeout=1500)",
+        "eval(el => el.click(),timeout=1500)",
+    ]
+
+    # 7. Minimal stub without force/timeout kwargs does not self-chain exception
+    class _MinimalFailingButton:
+        async def click(self) -> None:
+            raise RuntimeError("minimal click failed")
+
+    with pytest.raises(RuntimeError, match="minimal click failed") as exc_min:
+        asyncio.run(click_locator_resilient(_MinimalFailingButton(), allow_js_fallback=False))
+    assert exc_min.value.__cause__ is None
+
 
 def test_ensure_ui_mode_recovers_from_raf_stall_and_dom_replacement() -> None:
     from gemdelegate.dom_extract import ensure_ui_mode
@@ -790,3 +848,100 @@ def test_ensure_ui_mode_recovers_from_raf_stall_and_dom_replacement() -> None:
         is True
     )
     assert fresh.clicks == 1
+
+    # 3. Retry exhaustion: refreshed toggle missing -> GATE_MISMATCH (required=True) or False (required=False)
+    missing_lookups = {"n": 0}
+
+    async def _fv_missing_after_detach(_page, _sels: tuple[str, ...], timeout_ms: int = 1000):
+        missing_lookups["n"] += 1
+        return _DetachedToggle() if missing_lookups["n"] == 1 else None
+
+    with pytest.raises(GemdelegateError) as exc_missing:
+        asyncio.run(
+            ensure_ui_mode(
+                object(),
+                "task",
+                task_selectors=("t",),
+                chat_selectors=("c",),
+                first_visible=_fv_missing_after_detach,
+                required=True,
+            )
+        )
+    assert exc_missing.value.code == "GATE_MISMATCH"
+
+    missing_lookups["n"] = 0
+    assert (
+        asyncio.run(
+            ensure_ui_mode(
+                object(),
+                "task",
+                task_selectors=("t",),
+                chat_selectors=("c",),
+                first_visible=_fv_missing_after_detach,
+                required=False,
+            )
+        )
+        is False
+    )
+
+    # 4. Retry exhaustion: refreshed toggle also fails to click -> GATE_MISMATCH / False
+    async def _fv_always_detached(_page, _sels: tuple[str, ...], timeout_ms: int = 1000):
+        return _DetachedToggle()
+
+    with pytest.raises(GemdelegateError) as exc_retry_fail:
+        asyncio.run(
+            ensure_ui_mode(
+                object(),
+                "task",
+                task_selectors=("t",),
+                chat_selectors=("c",),
+                first_visible=_fv_always_detached,
+                required=True,
+            )
+        )
+    assert exc_retry_fail.value.code == "GATE_MISMATCH"
+    assert (
+        asyncio.run(
+            ensure_ui_mode(
+                object(),
+                "task",
+                task_selectors=("t",),
+                chat_selectors=("c",),
+                first_visible=_fv_always_detached,
+                required=False,
+            )
+        )
+        is False
+    )
+
+    # 5. Refreshed toggle is already active -> returns True without clicking again
+    class _AlreadyActiveToggle:
+        clicks = 0
+
+        async def get_attribute(self, name: str, timeout: int = 250) -> str | None:
+            return "true" if name == "aria-pressed" else None
+
+        async def click(self, *, timeout: int = 5000, force: bool = False) -> None:
+            self.clicks += 1
+
+    active_refreshed = _AlreadyActiveToggle()
+    active_lookups = {"n": 0}
+
+    async def _fv_becomes_active(_page, _sels: tuple[str, ...], timeout_ms: int = 1000):
+        active_lookups["n"] += 1
+        return _DetachedToggle() if active_lookups["n"] == 1 else active_refreshed
+
+    assert (
+        asyncio.run(
+            ensure_ui_mode(
+                object(),
+                "task",
+                task_selectors=("t",),
+                chat_selectors=("c",),
+                first_visible=_fv_becomes_active,
+                required=True,
+            )
+        )
+        is True
+    )
+    assert active_refreshed.clicks == 0

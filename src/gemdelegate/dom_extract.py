@@ -409,7 +409,7 @@ async def prepare_composer_prompt(
     return "replaced"
 
 
-async def _locator_actionable_now(loc: Any) -> bool:
+async def _locator_actionable_now(loc: Any, *, timeout_ms: int = 500) -> bool:
     """Return False if a locator explicitly reports hidden, disabled, or detached."""
     if hasattr(loc, "is_visible"):
         try:
@@ -419,7 +419,11 @@ async def _locator_actionable_now(loc: Any) -> bool:
             return False
     if hasattr(loc, "is_enabled"):
         try:
-            if not await loc.is_enabled():
+            try:
+                enabled = await loc.is_enabled(timeout=timeout_ms)
+            except TypeError:
+                enabled = await loc.is_enabled()
+            if not enabled:
                 return False
         except Exception:
             return False
@@ -442,6 +446,8 @@ async def click_locator_resilient(
             await loc.click()
             return
     except Exception as first_exc:
+        if "intercepts pointer events" in str(first_exc).lower():
+            raise
         if not await _locator_actionable_now(loc):
             raise
         last_exc: Exception = first_exc
@@ -455,10 +461,15 @@ async def click_locator_resilient(
                 last_exc = force_exc
         if allow_js_fallback and hasattr(loc, "evaluate"):
             try:
-                await loc.evaluate("el => el.click()")
+                try:
+                    await loc.evaluate("el => el.click()", timeout=force_timeout_ms)
+                except TypeError:
+                    await loc.evaluate("el => el.click()")
                 return
             except Exception as js_exc:
                 last_exc = js_exc
+        if last_exc is first_exc:
+            raise
         raise last_exc from first_exc
 
 
@@ -516,6 +527,7 @@ async def ensure_ui_mode(
         )
     except Exception as first_exc:
         # Re-locate once in case Angular re-rendered/detached the toggle during page hydration.
+        click_exc: Exception | None = first_exc
         refreshed_btn = await first_visible(page, selectors, timeout_ms=3000)
         if refreshed_btn is not None:
             if await is_mode_toggle_active(refreshed_btn):
@@ -528,21 +540,16 @@ async def ensure_ui_mode(
                     allow_js_fallback=True,
                 )
                 btn = refreshed_btn
+                click_exc = None
             except Exception as retry_exc:
-                if required:
-                    raise GemdelegateError(
-                        "GATE_MISMATCH",
-                        f"failed to click Gemini {label} mode toggle: {retry_exc}",
-                        f"verify {label} mode in the headed window or override {config_key} in config.toml",
-                    ) from retry_exc
-                return False
-        else:
+                click_exc = retry_exc
+        if click_exc is not None:
             if required:
                 raise GemdelegateError(
                     "GATE_MISMATCH",
-                    f"failed to click Gemini {label} mode toggle: {first_exc}",
+                    f"failed to click Gemini {label} mode toggle: {click_exc}",
                     f"verify {label} mode in the headed window or override {config_key} in config.toml",
-                ) from first_exc
+                ) from click_exc
             return False
     if pace_after_click_s > 0:
         await _sleep(pace_after_click_s)
@@ -576,6 +583,7 @@ async def ensure_task_mode(
     verify_poll_s: float = 0.1,
     pace_after_click_s: float = 0.0,
     sleep_fn: Any = None,
+    click_timeout_ms: int = 5000,
 ) -> bool:
     """Ensure Gemini Web is in Task mode (not Chat mode) before sending a prompt; fail closed when required."""
     return await ensure_ui_mode(
@@ -589,4 +597,5 @@ async def ensure_task_mode(
         verify_poll_s=verify_poll_s,
         pace_after_click_s=pace_after_click_s,
         sleep_fn=sleep_fn,
+        click_timeout_ms=click_timeout_ms,
     )
