@@ -735,3 +735,92 @@ def test_runner_halts_profile_on_unrecognized_card_and_cli_passes_approval_mode(
     res = runner.invoke(cli_mod.app, ["ask", "hi", "--approval-mode", "allow_once", "--json"])
     assert res.exit_code == 0, res.output
     assert captured["approval_mode"] == "allow_once"
+
+
+def test_handle_approval_card_js_fallback_when_force_click_is_noop(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("GEMDELEGATE_STATE_DIR", str(tmp_path / "state"))
+
+    class _NoOpApprovalBtn:
+        def __init__(self, label: str, card: Any) -> None:
+            self._label = label
+            self._card = card
+            self.calls: list[str] = []
+
+        async def is_visible(self) -> bool:
+            return True
+
+        async def is_enabled(self, *, timeout: int | None = None) -> bool:
+            return not self._card.resolved
+
+        async def is_disabled(self) -> bool:
+            return self._card.resolved
+
+        async def inner_text(self) -> str:
+            return self._label
+
+        async def click(self, *, timeout: int = 5000, force: bool = False) -> None:
+            self.calls.append(f"click(force={force})")
+            if not force:
+                raise TimeoutError("waiting for element to be visible, enabled and stable")
+            # Simulate silent Wayland compositor drop on force=True
+
+        async def evaluate(self, script: str, *, timeout: int | None = None) -> None:
+            self.calls.append(f"eval({script})")
+            self._card.resolved = True
+
+    class _BtnList:
+        def __init__(self, items: list[_NoOpApprovalBtn]) -> None:
+            self._items = items
+
+        async def count(self) -> int:
+            return len(self._items)
+
+        def nth(self, idx: int) -> _NoOpApprovalBtn:
+            return self._items[idx]
+
+    class _NoOpCard:
+        def __init__(self) -> None:
+            self.resolved = False
+            self.allow_btn = _NoOpApprovalBtn("Always allow", self)
+            self.once_btn = _NoOpApprovalBtn("Allow once", self)
+
+        async def is_visible(self) -> bool:
+            return not self.resolved
+
+        async def inner_text(self) -> str:
+            return "Gembridge wants to run tool files_read"
+
+        def locator(self, _sel: str) -> _BtnList:
+            return _BtnList([self.allow_btn, self.once_btn])
+
+    card = _NoOpCard()
+
+    class _CardGroup:
+        first = card
+
+        async def count(self) -> int:
+            return 1
+
+        def nth(self, _idx: int) -> _NoOpCard:
+            return card
+
+    class _Page:
+        def locator(self, _sel: str) -> _CardGroup:
+            return _CardGroup()
+
+    async def _noop_sleep(_secs: float) -> None:
+        return None
+
+    tracker = ApprovalTracker(ApprovalsConfig(click_delay_ms=0))
+    handled = asyncio.run(
+        handle_approval_card(
+            _Page(),
+            ("remy-confirmation-card-v2",),
+            tracker,
+            profile="work",
+            sleep_fn=_noop_sleep,
+        )
+    )
+    assert handled is True
+    assert card.resolved is True
+    assert card.allow_btn.calls == ["click(force=False)", "click(force=True)", "eval(el => el.click())"]

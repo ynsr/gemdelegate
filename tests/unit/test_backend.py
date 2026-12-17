@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -1949,3 +1951,257 @@ def test_ask_locks_chat_url_and_never_nudges_wrong_session(monkeypatch, tmp_path
     assert goto_urls == ["https://gemini.google.com/app/new-session-1"]
     assert stop_clicks == []
     assert all("report_task_done" not in txt for _, txt in typed_prompts)
+
+
+def test_submit_prompt_js_and_enter_fallback_on_noop_send_click() -> None:
+    import gemdelegate.backend as backend_mod
+
+    be = backend_mod.PlaywrightBackend()
+
+    class _Composer:
+        def __init__(self, text: str) -> None:
+            self.text = text
+            self.pressed: list[str] = []
+
+        async def inner_text(self) -> str:
+            return self.text
+
+        async def press(self, key: str) -> None:
+            self.pressed.append(key)
+            self.text = ""
+
+    class _SendBtn:
+        def __init__(self, comp: _Composer, *, clear_on_js: bool) -> None:
+            self.comp = comp
+            self.clear_on_js = clear_on_js
+            self.calls: list[str] = []
+
+        async def is_visible(self) -> bool:
+            return True
+
+        async def is_enabled(self, *, timeout: int | None = None) -> bool:
+            return True
+
+        async def click(self, *, timeout: int = 5000, force: bool = False) -> None:
+            self.calls.append(f"click(force={force})")
+
+        async def evaluate(self, script: str, *, timeout: int | None = None) -> None:
+            self.calls.append(f"eval({script})")
+            if self.clear_on_js:
+                self.comp.text = ""
+
+    # 1. No-op click -> JS el.click() clears composer (no Enter needed)
+    comp1 = _Composer("hello world")
+    btn1 = _SendBtn(comp1, clear_on_js=True)
+    asyncio.run(be._submit_prompt(comp1, btn1, "hello world"))
+    assert btn1.calls == ["click(force=False)", "eval(el => el.click())"]
+    assert comp1.pressed == []
+
+    # 2. Both click and JS click leave text -> falls back to Enter
+    comp2 = _Composer("hello world")
+    btn2 = _SendBtn(comp2, clear_on_js=False)
+    asyncio.run(be._submit_prompt(comp2, btn2, "hello world"))
+    assert btn2.calls == ["click(force=False)", "eval(el => el.click())"]
+    assert comp2.pressed == ["Enter"]
+
+
+def test_select_model_js_fallback_and_dump_dom_on_gate_mismatch(monkeypatch, tmp_path: Path, capsys) -> None:
+    import os
+    import types
+
+    import gemdelegate.backend as backend_mod
+    from gemdelegate.browser_cdp import compute_launch_flags_hash, ensure_cdp_browser
+    from gemdelegate.locking import BrowserMetadata, ensure_profile_dir, write_browser_metadata
+
+    # 1. ensure_cdp_browser warns on stderr when reusing a live browser with stale launch flags
+    pdir = tmp_path / "stale_prof"
+    ensure_profile_dir(pdir)
+    write_browser_metadata(
+        pdir,
+        BrowserMetadata(
+            pid=os.getpid(),
+            ws_url="ws://127.0.0.1:9222/devtools/browser/1",
+            proxy_url="socks5://127.0.0.1:1080",
+            timezone="UTC",
+            headed=True,
+            launch_flags_hash="",
+        ),
+    )
+    monkeypatch.setattr("gemdelegate.browser_cdp.is_cdp_endpoint_alive", lambda _ws: True)
+    reused = ensure_cdp_browser(
+        pdir,
+        proxy_url="socks5://127.0.0.1:1080",
+        timezone="UTC",
+        headed=True,
+        browser_binary="/usr/bin/chrome",
+        extra_args=[],
+    )
+    assert reused.pid == os.getpid()
+    assert "older launch flags" in capsys.readouterr().err
+    assert compute_launch_flags_hash(extra_args=["--foo"]) != compute_launch_flags_hash(extra_args=[])
+
+    # 2. _select_model retries picker button and chosen item with JS el.click() when click is a no-op
+    be = backend_mod.PlaywrightBackend()
+    state = {"menu_open": False, "label": "Gemini Flash"}
+
+    class _PickerBtn:
+        def __init__(self) -> None:
+            self.evals = 0
+
+        async def is_visible(self) -> bool:
+            return True
+
+        async def is_enabled(self, *, timeout: int | None = None) -> bool:
+            return True
+
+        async def inner_text(self) -> str:
+            return str(state["label"])
+
+        async def click(self, **_kw: Any) -> None:
+            return None  # no-op
+
+        async def evaluate(self, _script: str, *, timeout: int | None = None) -> None:
+            self.evals += 1
+            state["menu_open"] = True
+
+    class _OptionItem:
+        def __init__(self) -> None:
+            self.evals = 0
+
+        async def is_visible(self) -> bool:
+            return bool(state["menu_open"])
+
+        async def is_enabled(self, *, timeout: int | None = None) -> bool:
+            return True
+
+        async def inner_text(self) -> str:
+            return "Gemini 2.5 Pro"
+
+        async def click(self, **_kw: Any) -> None:
+            return None  # no-op
+
+        async def evaluate(self, _script: str, *, timeout: int | None = None) -> None:
+            self.evals += 1
+            state["label"] = "Gemini 2.5 Pro"
+
+    picker_btn = _PickerBtn()
+    opt_item = _OptionItem()
+
+    class _OptList:
+        def __init__(self, items: list[_OptionItem]) -> None:
+            self._items = items
+
+        async def count(self) -> int:
+            return len(self._items) if state["menu_open"] else 0
+
+        def nth(self, idx: int) -> _OptionItem:
+            return self._items[idx]
+
+    class _ModelPage:
+        def locator(self, sel: str) -> _OptList:
+            return _OptList([opt_item] if sel == be.selectors.model_option[0] else [])
+
+    async def _fv_model(_page: Any, sels: tuple[str, ...], timeout_ms: int = 3000) -> Any:
+        if sels == be.selectors.model_picker_button:
+            return picker_btn
+        if sels == be.selectors.model_option:
+            return opt_item if state["menu_open"] else None
+        return None
+
+    monkeypatch.setattr(be, "_first_visible", _fv_model)
+    asyncio.run(be._select_model(_ModelPage(), "2.5 Pro", verify_timeout_s=0.02, verify_poll_s=0.005))
+    assert picker_btn.evals == 1
+    assert opt_item.evals == 1
+
+    # 3. GATE_MISMATCH triggers --dump-dom in PlaywrightBackend.ask()
+    be2 = backend_mod.PlaywrightBackend()
+    dumped: list[Path] = []
+
+    async def _fake_dump(_page: Any, dest: Path) -> Path:
+        dumped.append(dest)
+        return dest / "dom.html"
+
+    class _GatePage:
+        url = "https://gemini.google.com/app"
+        _gmd_tz_override = "UTC"
+
+        async def evaluate(self, _script: str) -> str:
+            return "hidden"
+
+        async def goto(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+    gate_page = _GatePage()
+
+    class _FakeBrowser:
+        contexts = [types.SimpleNamespace(pages=[gate_page])]
+
+        async def close(self) -> None:
+            return None
+
+    class _FakePW:
+        chromium = types.SimpleNamespace(
+            executable_path="/usr/bin/chrome",
+            connect_over_cdp=lambda _ws: asyncio.sleep(0, result=_FakeBrowser()),
+        )
+
+        async def __aenter__(self) -> _FakePW:
+            return self
+
+        async def __aexit__(self, *args: object) -> bool:
+            return False
+
+    monkeypatch.setitem(
+        __import__("sys").modules,
+        "playwright.async_api",
+        types.SimpleNamespace(async_playwright=lambda: _FakePW()),
+    )
+    monkeypatch.setattr(backend_mod, "resolve_browser_binary", lambda *_a, **_kw: "/usr/bin/chrome")
+    monkeypatch.setattr(
+        backend_mod,
+        "ensure_cdp_browser",
+        lambda *_a, **_kw: BrowserMetadata(
+            pid=9999,
+            ws_url="ws://127.0.0.1:9222/devtools/browser/1",
+            proxy_url="socks5://127.0.0.1:1080",
+            timezone="UTC",
+            headed=True,
+        ),
+    )
+
+    async def _noop(*_a: Any, **_kw: Any) -> None:
+        return None
+
+    async def _false(*_a: Any, **_kw: Any) -> bool:
+        return False
+
+    async def _raise_gate(*_a: Any, **_kw: Any) -> bool:
+        raise GemdelegateError("GATE_MISMATCH", "toggle failed", "")
+
+    monkeypatch.setattr(be2, "_check_page_state", _noop)
+    monkeypatch.setattr(be2, "_verify_page_identity", _noop)
+    monkeypatch.setattr(be2, "_handle_known_or_unknown_dialogs", _false)
+    monkeypatch.setattr(be2, "_first_visible", lambda *_a, **_kw: asyncio.sleep(0, result=object()))
+    monkeypatch.setattr(backend_mod, "ensure_ui_mode", _raise_gate)
+    monkeypatch.setattr(backend_mod, "dump_page_dom", _fake_dump)
+
+    dump_dir = tmp_path / "gate_dump"
+    with pytest.raises(GemdelegateError) as exc_gate:
+        asyncio.run(
+            be2.ask(
+                prompt="hi",
+                profile_dir=tmp_path,
+                proxy_url="socks5://127.0.0.1:1080",
+                timezone="UTC",
+                model=None,
+                chat_url=None,
+                timeout_s=1.0,
+                poll_interval_ms=10,
+                settle_ms=10,
+                headed=True,
+                max_concurrency=1,
+                dump_dom_dir=dump_dir,
+            )
+        )
+    assert exc_gate.value.code == "GATE_MISMATCH"
+    assert dumped == [dump_dir]

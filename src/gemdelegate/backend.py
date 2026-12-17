@@ -27,10 +27,12 @@ from .dom_extract import (
     ensure_ui_mode,
     is_transient_ui_error,
     prepare_composer_prompt,
+    read_composer_text,
     read_new_response,
     read_response_activity_fingerprint,
     snapshot_activity_containers,
     snapshot_responses,
+    try_js_click_if_actionable,
 )
 from .dom_inspect import IDENTITY_SELECTORS, dump_page_dom
 from .errors import GemdelegateError
@@ -301,6 +303,39 @@ class PlaywrightBackend(GeminiBackend):
         await click_locator_resilient(loc, timeout_ms=5000, force_timeout_ms=3000)
         await self._pace_after_click()
 
+    async def _submit_prompt(self, composer: Any, send_btn: Any | None, expected_text: str) -> None:
+        if send_btn is None:
+            await composer.press("Enter")
+            await self._pace_after_click()
+            return
+        await self._click_and_pace(send_btn)
+        target = expected_text.strip()
+        if not target:
+            return
+        if await read_composer_text(composer) != target:
+            return
+        # Occluded/Wayland force=True click can return without submitting; retry via JS click or Enter.
+        if await try_js_click_if_actionable(send_btn, timeout_ms=3000):
+            await self._pace_after_click()
+            if await read_composer_text(composer) != target:
+                return
+        await composer.press("Enter")
+        await self._pace_after_click()
+
+    async def _collect_ui_diagnostics(self, page: Any, *, waited_s: float | None = None) -> str:
+        parts: list[str] = []
+        raw_url = str(getattr(page, "url", "") or "")
+        if raw_url:
+            parts.append(f"url={self._redact_url(raw_url)}")
+        if waited_s is not None:
+            parts.append(f"waited={waited_s:.1f}s")
+        if hasattr(page, "evaluate"):
+            with contextlib.suppress(Exception):
+                vis_state = await page.evaluate("() => document.visibilityState")
+                if isinstance(vis_state, str) and vis_state:
+                    parts.append(f"visibility={vis_state}")
+        return f" ({', '.join(parts)})" if parts else ""
+
     async def _input_prompt(self, page: Any, composer: Any, text: str) -> None:
         if self.typing_mode == "typed" and self.type_delay_ms > 0 and hasattr(composer, "press_sequentially"):
             lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
@@ -555,6 +590,30 @@ class PlaywrightBackend(GeminiBackend):
         if current_label and match_model_candidate([candidates[0]], [(current_label, True)]) is not None:
             return
         excluded_labels: set[str] = set()
+
+        async def _poll_model_verified(target_short: str, target_full: str) -> tuple[bool, bool, str]:
+            deadline, cur_label = time.monotonic() + max(verify_timeout_s, 0.0), ""
+            while True:
+                if await self._handle_known_or_unknown_dialogs(page):
+                    excluded_labels.add(target_full)
+                    return False, True, cur_label
+                rem_ms = max(50, min(500, int((deadline - time.monotonic()) * 1000)))
+                verified = await self._first_visible(
+                    page, self.selectors.model_picker_button, timeout_ms=rem_ms
+                )
+                cur_label = await self._read_picker_label(verified) if verified is not None else ""
+                if cur_label and (
+                    match_model_candidate([target_short], [(cur_label, True)]) is not None
+                    or (
+                        target_full != target_short
+                        and match_model_candidate([cur_label], [(target_full, True)]) is not None
+                    )
+                ):
+                    return True, False, cur_label
+                if time.monotonic() >= deadline:
+                    return False, False, cur_label
+                await asyncio.sleep(verify_poll_s)
+
         for attempt in range(len(candidates)):
             if attempt > 0:
                 btn = await self._first_visible(page, self.selectors.model_picker_button, timeout_ms=5000)
@@ -563,7 +622,10 @@ class PlaywrightBackend(GeminiBackend):
                         "GATE_MISMATCH", "could not locate Gemini model picker", "check selectors config"
                     )
             await self._click_and_pace(btn)
-            await self._first_visible(page, self.selectors.model_option, timeout_ms=3000)
+            first_opt = await self._first_visible(page, self.selectors.model_option, timeout_ms=3000)
+            if first_opt is None and await try_js_click_if_actionable(btn, timeout_ms=3000):
+                await self._pace_after_click()
+                await self._first_visible(page, self.selectors.model_option, timeout_ms=3000)
             collected: list[tuple[Any, str, str, bool]] = []
             available: list[tuple[str, bool]] = []
             for sel in self.selectors.model_option:
@@ -597,31 +659,18 @@ class PlaywrightBackend(GeminiBackend):
                 )
             chosen_item, chosen_short, chosen_full, _ = collected[matched_idx]
             await self._click_and_pace(chosen_item)
-            deadline, label = time.monotonic() + max(verify_timeout_s, 0.0), ""
-            upgraded_gated = False
-            while True:
-                if await self._handle_known_or_unknown_dialogs(page):
-                    excluded_labels.add(chosen_full)
-                    upgraded_gated = True
-                    break
-                rem_ms = max(50, min(500, int((deadline - time.monotonic()) * 1000)))
-                verified = await self._first_visible(
-                    page, self.selectors.model_picker_button, timeout_ms=rem_ms
-                )
-                label = await self._read_picker_label(verified) if verified is not None else ""
-                if label and (
-                    match_model_candidate([chosen_short], [(label, True)]) is not None
-                    or (
-                        chosen_full != chosen_short
-                        and match_model_candidate([label], [(chosen_full, True)]) is not None
-                    )
-                ):
-                    return
-                if time.monotonic() >= deadline:
-                    break
-                await asyncio.sleep(verify_poll_s)
+            verified_ok, upgraded_gated, label = await _poll_model_verified(chosen_short, chosen_full)
+            if verified_ok:
+                return
             if upgraded_gated:
                 continue
+            if await try_js_click_if_actionable(chosen_item, timeout_ms=3000):
+                await self._pace_after_click()
+                verified_ok, upgraded_gated, label = await _poll_model_verified(chosen_short, chosen_full)
+                if verified_ok:
+                    return
+                if upgraded_gated:
+                    continue
             raise GemdelegateError(
                 "GATE_MISMATCH",
                 f"model selection verification failed: expected {chosen_full!r}, picker shows {label!r}",
@@ -691,12 +740,16 @@ class PlaywrightBackend(GeminiBackend):
                 await self._verify_page_identity(page, profile_dir, forbidden_emails_sha256)
                 await self._handle_known_or_unknown_dialogs(page)
 
+                composer_started = time.monotonic()
                 composer_timeout_ms = min(30000, max(10000, int(page_load_timeout_s * 1000)))
                 composer = await self._first_visible(page, self.selectors.composer, timeout_ms=composer_timeout_ms)
                 if composer is None:
                     await self._check_page_state(page, http_statuses)
+                    diag = await self._collect_ui_diagnostics(page, waited_s=time.monotonic() - composer_started)
                     raise GemdelegateError(
-                        "UI_SELECTOR_FAILED", "prompt composer not found", "verify session with `gmd status`"
+                        "UI_SELECTOR_FAILED",
+                        f"prompt composer not found{diag}",
+                        "verify session with `gmd status`",
                     )
 
                 await ensure_ui_mode(
@@ -736,11 +789,7 @@ class PlaywrightBackend(GeminiBackend):
                 )
                 await self._pre_submit_delay()
                 send_btn = await self._first_visible(page, self.selectors.send_button, timeout_ms=3000)
-                if send_btn is not None:
-                    await self._click_and_pace(send_btn)
-                else:
-                    await composer.press("Enter")
-                    await self._pace_after_click()
+                await self._submit_prompt(composer, send_btn, prompt)
 
                 started_at = time.monotonic()
                 hard_deadline = started_at + max_task_duration_s if max_task_duration_s > 0.0 else None
@@ -916,11 +965,7 @@ class PlaywrightBackend(GeminiBackend):
                                     stability.reset()
                                     await asyncio.sleep(poll_interval_ms / 1000.0)
                                     continue
-                                if nudge_send is not None:
-                                    await self._click_and_pace(nudge_send)
-                                else:
-                                    await nudge_composer.press("Enter")
-                                    await self._pace_after_click()
+                                await self._submit_prompt(nudge_composer, nudge_send, nudge_prompt)
                                 before_count = next_before_count
                                 before_activity_count = next_before_activity_count
                                 last_activity_fp = ""
@@ -987,7 +1032,11 @@ class PlaywrightBackend(GeminiBackend):
                     "RESPONSE_TIMEOUT", f"Gemini response timed out after {timeout_s}s", "increase --timeout"
                 )
             except GemdelegateError as exc:
-                if exc.code == "UI_SELECTOR_FAILED" and dump_dom_dir is not None and page is not None:
+                if (
+                    exc.code in {"UI_SELECTOR_FAILED", "GATE_MISMATCH"}
+                    and dump_dom_dir is not None
+                    and page is not None
+                ):
                     await dump_page_dom(page, dump_dom_dir)
                 raise
             finally:

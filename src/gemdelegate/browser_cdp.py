@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import shutil
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.request
@@ -96,6 +98,29 @@ _CDP_BACKGROUND_ARGS = [
     "--disable-backgrounding-occluded-windows",
     "--disable-renderer-backgrounding",
 ]
+
+
+def compute_launch_flags_hash(
+    *,
+    extra_args: list[str] | None = None,
+    password_store: str = "basic",
+) -> str:
+    """Return a short deterministic digest of the non-ephemeral CDP Chrome launch flags."""
+    base = [a for a in BASE_LAUNCH_ARGS if password_store == "basic" or not a.startswith("--password-store=")]
+    flags = [*base, *_CDP_BACKGROUND_ARGS, *(extra_args or ())]
+    payload = "\x00".join(flags).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()[:16]
+
+
+def has_stale_launch_flags(
+    meta: BrowserMetadata,
+    *,
+    extra_args: list[str] | None = None,
+    password_store: str = "basic",
+) -> bool:
+    """Return True if a running managed browser was launched with different or older flags."""
+    expected = compute_launch_flags_hash(extra_args=extra_args, password_store=password_store)
+    return meta.launch_flags_hash != expected
 
 
 def build_chromium_args(
@@ -276,7 +301,15 @@ def spawn_cdp_browser(
             "timed out waiting for Chromium CDP endpoint",
             "verify Playwright Chromium is installed (`playwright install chromium`)",
         )
-    meta = BrowserMetadata(pid=proc.pid, ws_url=ws_url, proxy_url=proxy_url, timezone=timezone, headed=headed)
+    flags_hash = compute_launch_flags_hash(extra_args=extra_args, password_store=password_store)
+    meta = BrowserMetadata(
+        pid=proc.pid,
+        ws_url=ws_url,
+        proxy_url=proxy_url,
+        timezone=timezone,
+        headed=headed,
+        launch_flags_hash=flags_hash,
+    )
     write_browser_metadata(profile_dir, meta)
     return meta
 
@@ -303,6 +336,12 @@ def ensure_cdp_browser(
             and meta.headed == headed
             and is_cdp_endpoint_alive(meta.ws_url)
         ):
+            if has_stale_launch_flags(meta, extra_args=extra_args, password_store=password_store):
+                print(
+                    f"warning: managed Chrome for {profile_dir.name!r} (pid={meta.pid}) was started with "
+                    f"older launch flags; run `gmd browser stop --profile {profile_dir.name}` when convenient",
+                    file=sys.stderr,
+                )
             return meta
         if meta is not None:
             _wait_for_other_slots_to_drain(

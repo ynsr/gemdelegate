@@ -7,7 +7,7 @@ from typing import Annotated, Any
 
 import typer
 
-from .browser_cdp import close_profile_browser, is_cdp_endpoint_alive
+from .browser_cdp import close_profile_browser, has_stale_launch_flags, is_cdp_endpoint_alive
 from .cli_help import RichHelpGroup
 from .cli_profile import JsonFlag, NoColor, complete_profiles, is_no_color
 from .config import load_config, resolve_profile_dir
@@ -50,6 +50,11 @@ def browser_status_cmd(
         pdir = resolve_profile_dir(name, prof)
         meta = read_browser_metadata(pdir)
         cdp_alive = is_cdp_endpoint_alive(meta.ws_url) if meta is not None else False
+        stale_flags = (
+            has_stale_launch_flags(meta, extra_args=prof.extra_args, password_store=prof.password_store)
+            if meta is not None
+            else False
+        )
         rows.append(
             {
                 "profile": name,
@@ -57,6 +62,7 @@ def browser_status_cmd(
                 "pid": meta.pid if meta is not None else None,
                 "headed": meta.headed if meta is not None else None,
                 "cdp_alive": cdp_alive,
+                "stale_flags": stale_flags,
                 "proxy_url": meta.proxy_url if meta is not None else "",
                 "timezone": meta.timezone if meta is not None else "",
                 "active_slots": active_slot_count(pdir, prof.max_concurrency),

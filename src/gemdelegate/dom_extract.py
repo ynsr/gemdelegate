@@ -430,6 +430,19 @@ async def _locator_actionable_now(loc: Any, *, timeout_ms: int = 500) -> bool:
     return True
 
 
+async def try_js_click_if_actionable(loc: Any, *, timeout_ms: int = 3000) -> bool:
+    """Invoke DOM el.click() if locator supports evaluate() and is currently visible and enabled."""
+    if not hasattr(loc, "evaluate") or not await _locator_actionable_now(loc):
+        return False
+    with contextlib.suppress(Exception):
+        try:
+            await loc.evaluate("el => el.click()", timeout=timeout_ms)
+        except TypeError:
+            await loc.evaluate("el => el.click()")
+        return True
+    return False
+
+
 async def click_locator_resilient(
     loc: Any,
     *,
@@ -574,23 +587,25 @@ async def ensure_ui_mode(
     js_target = await first_visible(page, selectors, timeout_ms=3000) or btn
     if await is_mode_toggle_active(js_target):
         return True
-    if hasattr(js_target, "evaluate") and await _locator_actionable_now(js_target):
-        js_clicked = False
-        with contextlib.suppress(Exception):
-            try:
-                await js_target.evaluate("el => el.click()", timeout=3000)
-            except TypeError:
-                await js_target.evaluate("el => el.click()")
-            js_clicked = True
-        if js_clicked:
-            if pace_after_click_s > 0:
-                await _sleep(pace_after_click_s)
-            if await _poll_active(js_target):
-                return True
+    if await try_js_click_if_actionable(js_target, timeout_ms=3000):
+        if pace_after_click_s > 0:
+            await _sleep(pace_after_click_s)
+        if await _poll_active(js_target):
+            return True
     if required:
+        diag_parts: list[str] = []
+        aria_pressed = await _get_attr_fast(js_target, "aria-pressed")
+        if aria_pressed is not None:
+            diag_parts.append(f"aria-pressed={aria_pressed!r}")
+        if hasattr(page, "evaluate"):
+            with contextlib.suppress(Exception):
+                vis_state = await page.evaluate("() => document.visibilityState")
+                if isinstance(vis_state, str) and vis_state:
+                    diag_parts.append(f"visibility={vis_state}")
+        diag_suffix = f" ({', '.join(diag_parts)})" if diag_parts else ""
         raise GemdelegateError(
             "GATE_MISMATCH",
-            f"Gemini {label} mode toggle did not activate after click",
+            f"Gemini {label} mode toggle did not activate after click{diag_suffix}",
             f"verify {label} mode in the headed window or override {config_key} in config.toml",
         )
     return False

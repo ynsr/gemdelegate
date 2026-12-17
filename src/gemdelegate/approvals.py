@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Literal, NamedTuple
 
 from .config import ApprovalMode, ApprovalsConfig, state_dir
-from .dom_extract import click_locator_resilient
+from .dom_extract import click_locator_resilient, try_js_click_if_actionable
 from .errors import GemdelegateError
 
 APPROVALS_AUDIT_FILENAME = "approvals_audit.jsonl"
@@ -356,4 +356,11 @@ async def handle_approval_card(
             "inspect headed browser and run `gmd profile resume <name>`",
         )
     await click_locator_resilient(target_btn, timeout_ms=5000, force_timeout_ms=3000)
+    if hasattr(target_btn, "evaluate"):
+        await sleep_fn(0.15)
+        card_still_visible = False
+        with contextlib.suppress(Exception):
+            card_still_visible = bool(await card_loc.is_visible())
+        if card_still_visible and not await _is_card_resolved_disabled(card_loc):
+            await try_js_click_if_actionable(target_btn, timeout_ms=3000)
     return True
