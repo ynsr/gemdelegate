@@ -55,7 +55,7 @@ def resolve_and_acquire_profile(
         raise GemdelegateError(
             "NO_PROFILE_AVAILABLE",
             f"profile {name!r} is disabled",
-            f"enable {name!r} in config or choose another profile with --profile",
+            f"run `gmd profile update {name} --enable` or choose another profile with --profile",
         )
     assert_profile_not_halted(pdir, name)
     wait = float(cfg.limits.lock_wait_s) if wait_s is None else wait_s

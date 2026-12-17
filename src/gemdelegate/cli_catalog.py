@@ -36,7 +36,8 @@ def register_cli_help_catalog() -> None:
         group_meta={
             "profile": GroupMeta(
                 "Manage Gemini browser profiles.",
-                "profile add -> profile list -> profile show -> profile use/rotate -> profile resume -> profile remove",
+                "profile add -> profile list -> profile show -> profile update"
+                " -> profile use/rotate -> profile resume -> profile remove",
             ),
             "browser": GroupMeta(
                 "Inspect and stop long-lived profile browser processes.",
@@ -158,6 +159,20 @@ def register_cli_help_catalog() -> None:
                 required="<name>",
                 key_flags="--type, --model/-m/--default-model, --proxy, --default/--set-default",
                 examples=("gemdelegate profile add work --type paid --default",),
+            ),
+            "profile update": HelpMeta(
+                summary="Update properties of an existing browser profile.",
+                safety=("mutates-local", "idempotent"),
+                required="<name>",
+                key_flags=(
+                    "--model/-m/--default-model, --enable/--disable, --max-concurrency,"
+                    " --type, --thinking-level, --proxy, --timezone, --expected-country"
+                ),
+                constraints="Pass at least one option; pass '' to clear optional string fields.",
+                examples=(
+                    "gmd profile update work --model Pro --max-concurrency 2 --enable",
+                    "gmd profile update work --disable --json",
+                ),
             ),
             "profile use": HelpMeta(
                 summary="Set the default profile (audited; refuses halted profiles).",

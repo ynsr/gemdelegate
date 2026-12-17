@@ -164,7 +164,7 @@ def execute_inspect(
         raise GemdelegateError(
             "NO_PROFILE_AVAILABLE",
             f"profile {name!r} is disabled",
-            f"enable {name!r} in config or choose another profile with --profile",
+            f"run `gmd profile update {name} --enable` or choose another profile with --profile",
         )
     assert_profile_not_halted(pdir, name)
     proxy_url = resolve_proxy_url(cli_proxy, prof, cfg)

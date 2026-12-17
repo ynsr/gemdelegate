@@ -12,12 +12,16 @@ import typer
 
 from .cli_help import RichHelpGroup
 from .config import (
+    _UNSET,
+    PasswordStore,
     ProfileType,
+    ThinkingLevel,
     add_profile,
     load_config,
     remove_profile,
     resolve_profile_dir,
     state_dir,
+    update_profile,
     use_profile,
 )
 from .errors import GemdelegateError
@@ -90,6 +94,30 @@ def parse_profile_type(value: str | None) -> ProfileType | None:
     return cast(ProfileType, low)
 
 
+def parse_thinking_level(value: str) -> ThinkingLevel | None:
+    low = value.strip().lower()
+    if not low:
+        return None
+    if low not in {"low", "medium", "high"}:
+        raise GemdelegateError(
+            "INVALID_INPUT", f"invalid thinking level {value!r}", "use 'low', 'medium', 'high', or '' to clear"
+        )
+    return cast(ThinkingLevel, low)
+
+
+def parse_password_store(value: str) -> PasswordStore:
+    low = value.strip().lower()
+    if low not in {"auto", "basic"}:
+        raise GemdelegateError("INVALID_INPUT", f"invalid password store {value!r}", "use 'auto' or 'basic'")
+    return cast(PasswordStore, low)
+
+
+def _opt_str_or_clear(value: str | None) -> str | None:
+    assert value is not None
+    stripped = value.strip()
+    return stripped or None
+
+
 NoColor = Annotated[
     bool,
     typer.Option(
@@ -154,13 +182,16 @@ def profile_show(
         "name": name,
         "type": prof.type,
         "default_model": prof.default_model or "",
+        "default_thinking_level": prof.default_thinking_level or "",
         "proxy": redact_proxy_url(prof.proxy or cfg.proxy.url),
         "timezone": prof.timezone or cfg.proxy.timezone,
+        "expected_country": prof.expected_country or cfg.proxy.expected_country or "",
         "max_concurrency": prof.max_concurrency,
         "enabled": prof.enabled,
         "default": name == cfg.default_profile,
         "browser_binary": prof.browser_binary,
         "password_store": prof.password_store,
+        "extra_args": prof.extra_args,
         "identity": state["identity"],
         "halted": state["halted"],
         "imported": state["imported"],
@@ -217,6 +248,110 @@ def profile_add(
         )
     else:
         print(f"Added profile '{name}' ({ptype}) at {prof_dir}")
+
+
+@profile_app.command("update")
+def profile_update(
+    name: Annotated[str, typer.Argument(help="Profile name", autocompletion=complete_profiles)],
+    profile_type: Annotated[str | None, typer.Option("--type", help="Profile type (free|paid)")] = None,
+    model: Annotated[
+        str | None,
+        typer.Option("--model", "-m", "--default-model", help="Default Gemini model (pass '' to clear)"),
+    ] = None,
+    thinking_level: Annotated[
+        str | None,
+        typer.Option(
+            "--thinking-level",
+            "--default-thinking-level",
+            help="Default thinking level (low|medium|high; '' to clear)",
+        ),
+    ] = None,
+    proxy: Annotated[str | None, typer.Option("--proxy", help="Profile proxy override ('' to clear)")] = None,
+    timezone: Annotated[str | None, typer.Option("--timezone", help="Profile timezone override ('' to clear)")] = None,
+    expected_country: Annotated[
+        str | None, typer.Option("--expected-country", help="2-letter ISO country code ('' to clear)")
+    ] = None,
+    max_concurrency: Annotated[
+        int | None, typer.Option("--max-concurrency", min=1, max=3, help="Max concurrent slots (1..3)")
+    ] = None,
+    enabled: Annotated[bool | None, typer.Option("--enable/--disable", help="Enable or disable profile")] = None,
+    user_data_dir: Annotated[
+        str | None, typer.Option("--user-data-dir", help="Custom browser profile dir ('' to reset)")
+    ] = None,
+    browser_binary: Annotated[
+        str | None, typer.Option("--browser-binary", help="Custom browser binary path ('' to clear)")
+    ] = None,
+    password_store: Annotated[
+        str | None, typer.Option("--password-store", help="Browser password store (auto|basic)")
+    ] = None,
+    extra_args: Annotated[
+        list[str] | None, typer.Option("--extra-arg", help="Replace extra browser args (repeatable)")
+    ] = None,
+    clear_extra_args: Annotated[
+        bool, typer.Option("--clear-extra-args", help="Clear extra browser args")
+    ] = False,
+    as_json: JsonFlag = False,
+    no_color: NoColor = False,
+) -> None:
+    """Update properties of an existing browser profile."""
+    if extra_args is not None and clear_extra_args:
+        raise GemdelegateError(
+            "INVALID_INPUT",
+            "cannot combine --extra-arg with --clear-extra-args",
+            "pass either --extra-arg or --clear-extra-args",
+        )
+    ptype = parse_profile_type(profile_type) if profile_type is not None else _UNSET
+    tlevel = parse_thinking_level(thinking_level) if thinking_level is not None else _UNSET
+    pstore = parse_password_store(password_store) if password_store is not None else _UNSET
+    next_extra_args: list[str] | object = (
+        [] if clear_extra_args else (list(extra_args) if extra_args is not None else _UNSET)
+    )
+    cfg, updated, updated_fields = update_profile(
+        name,
+        profile_type=ptype if ptype is not None else _UNSET,
+        default_model=_opt_str_or_clear(model) if model is not None else _UNSET,
+        default_thinking_level=tlevel,
+        proxy=_opt_str_or_clear(proxy) if proxy is not None else _UNSET,
+        timezone=_opt_str_or_clear(timezone) if timezone is not None else _UNSET,
+        expected_country=_opt_str_or_clear(expected_country) if expected_country is not None else _UNSET,
+        max_concurrency=max_concurrency if max_concurrency is not None else _UNSET,
+        enabled=enabled if enabled is not None else _UNSET,
+        user_data_dir=user_data_dir.strip() if user_data_dir is not None else _UNSET,
+        browser_binary=browser_binary.strip() if browser_binary is not None else _UNSET,
+        password_store=pstore,
+        extra_args=cast(list[str], next_extra_args) if not isinstance(next_extra_args, type(_UNSET)) else _UNSET,
+    )
+    if enabled is False and cfg.default_profile == name:
+        print(
+            f"warning: disabled active default profile '{name}'; "
+            f"switch with `gmd profile use <other>` or re-enable with `gmd profile update {name} --enable`",
+            file=sys.stderr,
+        )
+    if as_json:
+        pdir = resolve_profile_dir(name, updated)
+        print(
+            json.dumps(
+                {
+                    "name": name,
+                    "updated_fields": updated_fields,
+                    "type": updated.type,
+                    "default": cfg.default_profile == name,
+                    "default_model": updated.default_model or "",
+                    "default_thinking_level": updated.default_thinking_level or "",
+                    "proxy": redact_proxy_url(updated.proxy) if updated.proxy else "",
+                    "timezone": updated.timezone or "",
+                    "expected_country": updated.expected_country or "",
+                    "max_concurrency": updated.max_concurrency,
+                    "enabled": updated.enabled,
+                    "browser_binary": updated.browser_binary,
+                    "password_store": updated.password_store,
+                    "extra_args": updated.extra_args,
+                    "user_data_dir": str(pdir),
+                }
+            )
+        )
+    else:
+        print(f"Updated profile '{name}' ({', '.join(updated_fields)}).")
 
 
 def _switch_default_profile(name: str, *, action: str, as_json: bool) -> None:

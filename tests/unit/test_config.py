@@ -14,6 +14,7 @@ from gemdelegate.config import (
     resolve_profile_dir,
     save_config,
     state_dir,
+    update_profile,
     use_profile,
     validate_profile_name,
 )
@@ -262,3 +263,79 @@ def test_removed_mcp_keys_fail_with_config_error(monkeypatch, tmp_path, key: str
     assert exc_info.value.code == "CONFIG_ERROR"
     assert str(cfg_file) in exc_info.value.message
     assert key in exc_info.value.message
+
+
+def test_update_profile_roundtrip_and_validation(monkeypatch, tmp_path) -> None:
+    monkeypatch.setenv("GEMDELEGATE_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setenv("GEMDELEGATE_DATA_DIR", str(tmp_path / "data"))
+    add_profile(name="work", profile_type="free", default_model="Flash", set_default=True)
+
+    cfg, updated, fields = update_profile(
+        "work",
+        profile_type="paid",
+        default_model="Pro",
+        default_thinking_level="high",
+        proxy="socks5://localhost:20171",
+        timezone="Europe/Berlin",
+        expected_country="de",
+        max_concurrency=3,
+        enabled=False,
+        browser_binary="/usr/bin/chromium",
+        password_store="basic",
+        extra_args=["--lang=en-US"],
+    )
+    assert set(fields) == {
+        "type",
+        "default_model",
+        "default_thinking_level",
+        "proxy",
+        "timezone",
+        "expected_country",
+        "max_concurrency",
+        "enabled",
+        "browser_binary",
+        "password_store",
+        "extra_args",
+    }
+    assert updated.type == "paid"
+    assert updated.default_model == "Pro"
+    assert updated.default_thinking_level == "high"
+    assert updated.proxy == "socks5://localhost:20171"
+    assert updated.timezone == "Europe/Berlin"
+    assert updated.expected_country == "DE"
+    assert updated.max_concurrency == 3
+    assert updated.enabled is False
+    assert updated.browser_binary == "/usr/bin/chromium"
+    assert updated.password_store == "basic"
+    assert updated.extra_args == ["--lang=en-US"]
+    assert cfg.profiles["work"] == updated
+
+    # Clearing nullable fields preserves untouched ones
+    _, cleared, cleared_fields = update_profile("work", default_model=None, enabled=True)
+    assert cleared_fields == ["default_model", "enabled"]
+    assert cleared.default_model is None
+    assert cleared.enabled is True
+    assert cleared.max_concurrency == 3
+
+    # Reloaded from disk matches
+    reloaded = load_config().profiles["work"]
+    assert reloaded.default_model is None
+    assert reloaded.enabled is True
+    assert reloaded.expected_country == "DE"
+
+    # Error cases: missing profile, no fields, out-of-range concurrency, bad user_data_dir
+    with pytest.raises(GemdelegateError) as missing_exc:
+        update_profile("ghost", enabled=False)
+    assert missing_exc.value.code == "PROFILE_NOT_FOUND"
+
+    with pytest.raises(GemdelegateError) as noop_exc:
+        update_profile("work")
+    assert noop_exc.value.code == "INVALID_INPUT"
+
+    with pytest.raises(GemdelegateError) as bad_conc:
+        update_profile("work", max_concurrency=9)
+    assert bad_conc.value.code == "INVALID_INPUT"
+
+    with pytest.raises(GemdelegateError) as bad_dir:
+        update_profile("work", user_data_dir=str(tmp_path / "outside"))
+    assert bad_dir.value.code == "CONFIG_ERROR"

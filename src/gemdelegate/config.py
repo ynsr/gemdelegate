@@ -27,6 +27,13 @@ ThinkingLevel = Literal["low", "medium", "high"]
 
 _PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 
+
+class _UnsetType:
+    """Sentinel type for omitted optional update fields."""
+
+
+_UNSET = _UnsetType()
+
 DEFAULT_GEOIP_URLS = [
     "https://ipwho.is/",
     "https://ipapi.co/json/",
@@ -456,6 +463,70 @@ def add_profile(
         cfg.default_profile = name
     save_config(cfg)
     return cfg, prof_dir
+
+
+def update_profile(
+    name: str,
+    *,
+    profile_type: ProfileType | _UnsetType = _UNSET,
+    default_model: str | None | _UnsetType = _UNSET,
+    default_thinking_level: ThinkingLevel | None | _UnsetType = _UNSET,
+    proxy: str | None | _UnsetType = _UNSET,
+    timezone: str | None | _UnsetType = _UNSET,
+    expected_country: str | None | _UnsetType = _UNSET,
+    max_concurrency: int | _UnsetType = _UNSET,
+    enabled: bool | _UnsetType = _UNSET,
+    user_data_dir: str | _UnsetType = _UNSET,
+    browser_binary: str | _UnsetType = _UNSET,
+    password_store: PasswordStore | _UnsetType = _UNSET,
+    extra_args: list[str] | _UnsetType = _UNSET,
+) -> tuple[Config, ProfileConfig, list[str]]:
+    validate_profile_name(name)
+    cfg = load_config()
+    if name not in cfg.profiles:
+        raise GemdelegateError(
+            "PROFILE_NOT_FOUND",
+            f"profile {name!r} does not exist",
+            "run `gemdelegate profile list` to see available profiles",
+        )
+    candidate_updates: dict[str, object] = {
+        "type": profile_type,
+        "default_model": default_model,
+        "default_thinking_level": default_thinking_level,
+        "proxy": proxy,
+        "timezone": timezone,
+        "expected_country": expected_country,
+        "max_concurrency": max_concurrency,
+        "enabled": enabled,
+        "user_data_dir": user_data_dir,
+        "browser_binary": browser_binary,
+        "password_store": password_store,
+        "extra_args": extra_args,
+    }
+    updates = {k: v for k, v in candidate_updates.items() if not isinstance(v, _UnsetType)}
+    if not updates:
+        raise GemdelegateError(
+            "INVALID_INPUT",
+            "no profile fields specified to update",
+            "pass at least one option to update (see `gmd profile update --help`)",
+        )
+    merged = cfg.profiles[name].model_dump()
+    merged.update(updates)
+    try:
+        updated = ProfileConfig.model_validate(merged)
+    except pydantic.ValidationError as exc:
+        raise GemdelegateError(
+            "INVALID_INPUT",
+            f"invalid profile update for {name!r}: {exc}",
+            "check option values with `gmd profile update --help`",
+        ) from exc
+    if "user_data_dir" in updates:
+        prof_dir = resolve_profile_dir(name, updated)
+        prof_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(prof_dir, 0o700)
+    cfg.profiles[name] = updated
+    save_config(cfg)
+    return cfg, updated, list(updates.keys())
 
 
 def use_profile(name: str) -> Config:

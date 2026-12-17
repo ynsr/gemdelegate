@@ -40,7 +40,7 @@ gmd status --json                              # inspect proxy, timezone, auth, 
 - `doctor` — Run environment, GeoIP/country, auth, `gembridge_hub`, `mcp_registration`, `tunnel_funnel`, and `gemini_language` health checks (`status: ok|missing`).
 - `setup` — Register `gmd mcp-stdio` in Antigravity `mcp_config.json` and probe GemBridge `/health`.
 - `schema` — Emit JSON Schema for config and result types.
-- `profile` — Manage profiles (`add`, `list`, `show`, `use`, `rotate`, `resume`, `remove`).
+- `profile` — Manage profiles (`add`, `list`, `show`, `update`, `use`, `rotate`, `resume`, `remove`).
 - `completions` — Generate shell completion scripts (`show bash|zsh|fish`).
 
 ## Configuration & Guides

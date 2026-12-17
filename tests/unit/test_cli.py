@@ -367,6 +367,7 @@ def test_cli_help_budgets():
         ["profile", "list"],
         ["profile", "show"],
         ["profile", "add"],
+        ["profile", "update"],
         ["profile", "use"],
         ["profile", "rotate"],
         ["profile", "resume"],
@@ -429,3 +430,101 @@ def test_ask_stream_json_emits_progress_event(monkeypatch, tmp_path) -> None:
     assert prog_events[0]["progress_percent"] == 40.0
     assert prog_events[0]["status_summary"] == "Running tests"
     assert prog_events[0]["estimated_remaining_seconds"] == 120
+
+
+def test_profile_update_cli_fields_clearing_and_errors(monkeypatch, tmp_path) -> None:
+    monkeypatch.setenv("GEMDELEGATE_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setenv("GEMDELEGATE_DATA_DIR", str(tmp_path / "data"))
+
+    assert runner.invoke(app, ["profile", "add", "work", "--type", "free", "--default"]).exit_code == 0
+
+    res = runner.invoke(
+        app,
+        [
+            "profile",
+            "update",
+            "work",
+            "--type",
+            "paid",
+            "--model",
+            "Pro",
+            "--thinking-level",
+            "high",
+            "--proxy",
+            "socks5://user:secret@localhost:20171",
+            "--timezone",
+            "Europe/Berlin",
+            "--expected-country",
+            "de",
+            "--max-concurrency",
+            "2",
+            "--disable",
+            "--browser-binary",
+            "/usr/bin/chromium",
+            "--password-store",
+            "basic",
+            "--extra-arg",
+            "--lang=en-US",
+            "--json",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    data = json.loads(res.stdout)
+    assert data["name"] == "work"
+    assert data["type"] == "paid"
+    assert data["default_model"] == "Pro"
+    assert data["default_thinking_level"] == "high"
+    assert "secret" not in data["proxy"]
+    assert data["timezone"] == "Europe/Berlin"
+    assert data["expected_country"] == "DE"
+    assert data["max_concurrency"] == 2
+    assert data["enabled"] is False
+    assert data["browser_binary"] == "/usr/bin/chromium"
+    assert data["password_store"] == "basic"
+    assert data["extra_args"] == ["--lang=en-US"]
+
+    # Clear optional fields & re-enable
+    res_clear = runner.invoke(
+        app,
+        [
+            "profile",
+            "update",
+            "work",
+            "--default-model",
+            "",
+            "--thinking-level",
+            "",
+            "--clear-extra-args",
+            "--enable",
+            "--json",
+        ],
+    )
+    assert res_clear.exit_code == 0, res_clear.output
+    cleared = json.loads(res_clear.stdout)
+    assert cleared["default_model"] == ""
+    assert cleared["default_thinking_level"] == ""
+    assert cleared["extra_args"] == []
+    assert cleared["enabled"] is True
+    assert cleared["max_concurrency"] == 2
+
+    # No-op update raises INVALID_INPUT (exit_code=2)
+    from gemdelegate.errors import GemdelegateError
+
+    res_noop = runner.invoke(app, ["profile", "update", "work"])
+    assert isinstance(res_noop.exception, GemdelegateError)
+    assert res_noop.exception.code == "INVALID_INPUT"
+    assert res_noop.exception.exit_code == 2
+
+    # Conflicting extra-arg flags raise INVALID_INPUT (exit_code=2)
+    res_conflict = runner.invoke(
+        app, ["profile", "update", "work", "--extra-arg", "--foo", "--clear-extra-args"]
+    )
+    assert isinstance(res_conflict.exception, GemdelegateError)
+    assert res_conflict.exception.code == "INVALID_INPUT"
+    assert res_conflict.exception.exit_code == 2
+
+    # Unknown profile raises PROFILE_NOT_FOUND (exit_code=2)
+    res_missing = runner.invoke(app, ["profile", "update", "ghost", "--enable"])
+    assert isinstance(res_missing.exception, GemdelegateError)
+    assert res_missing.exception.code == "PROFILE_NOT_FOUND"
+    assert res_missing.exception.exit_code == 2
