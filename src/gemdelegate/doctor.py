@@ -12,9 +12,14 @@ from typing import Any, Literal
 import httpx
 
 from .backend import GeminiBackend, PlaywrightBackend
-from .browser_cdp import check_brave_fingerprinting_note, resolve_browser_binary
+from .browser_cdp import (
+    check_brave_fingerprinting_note,
+    has_stale_launch_flags,
+    resolve_browser_binary,
+)
 from .config import Config, ProfileConfig, resolve_profile_dir
 from .errors import GemdelegateError
+from .locking import read_browser_metadata
 from .proxy import redact_proxy_url, resolve_proxy_url, verify_proxy_running
 from .setup_mcp import default_antigravity_mcp_config
 from .task_queue import check_gembridge_health
@@ -87,6 +92,36 @@ def _check_chromium(picked: tuple[str, ProfileConfig] | None) -> dict[str, Any]:
         "Chromium binary not found (install google-chrome or run `playwright install chromium`)",
         hint="install google-chrome or run `playwright install chromium`",
     )
+
+
+def _check_browser_flags(cfg: Config) -> dict[str, Any]:
+    stale: list[str] = []
+    stale_names: list[str] = []
+    running = 0
+    for name, prof in cfg.profiles.items():
+        pdir = resolve_profile_dir(name, prof)
+        meta = read_browser_metadata(pdir)
+        if meta is None:
+            continue
+        running += 1
+        if has_stale_launch_flags(meta, extra_args=prof.extra_args, password_store=prof.password_store):
+            stale.append(f"{name} (pid={meta.pid})")
+            stale_names.append(name)
+    if stale:
+        stop_cmd = (
+            f"gmd browser stop --profile {stale_names[0]}"
+            if len(stale_names) == 1
+            else "gmd browser stop --all"
+        )
+        return _make_check(
+            "browser_flags",
+            "warn",
+            f"running browser(s) using outdated launch flags: {', '.join(stale)}",
+            hint=f"run `{stop_cmd}` when convenient so Chrome restarts with current launch flags",
+        )
+    if running == 0:
+        return _make_check("browser_flags", "pass", "no running managed browser")
+    return _make_check("browser_flags", "pass", f"{running} running managed browser(s) up to date")
 
 
 def _check_profile_permissions(cfg: Config) -> dict[str, Any]:
@@ -242,6 +277,7 @@ def run_doctor(
         [
             _make_check("config", "pass", f"{len(cfg.profiles)} profile(s) configured"),
             _check_profile_permissions(cfg),
+            _check_browser_flags(cfg),
         ]
     )
 
@@ -303,6 +339,7 @@ def run_doctor(
                     keep_alive=cfg.browser.keep_alive,
                     webrtc_js_patch=cfg.browser.webrtc_js_patch,
                     page_load_timeout_s=float(cfg.limits.page_load_timeout_s),
+                    profile_name=prof_name,
                 )
             )
             checks.append(

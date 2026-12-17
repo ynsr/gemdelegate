@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import socket
 import threading
+from pathlib import Path
 
 import httpx
 
@@ -182,3 +183,78 @@ def test_doctor_redacts_proxy_shows_country_and_brave_advisory(monkeypatch, tmp_
         assert any(c["name"] == "gembridge_hub" and c["ok"] is False for c in checks_down)
     finally:
         srv.close()
+
+
+def test_doctor_browser_flags_check_warns_on_stale_running_browser(tmp_path: Path, monkeypatch) -> None:
+    import os
+
+    from gemdelegate.browser_cdp import compute_launch_flags_hash
+    from gemdelegate.config import Config, ProfileConfig, resolve_profile_dir
+    from gemdelegate.doctor import _check_browser_flags
+    from gemdelegate.locking import BrowserMetadata, ensure_profile_dir, write_browser_metadata
+
+    monkeypatch.setenv("GEMDELEGATE_DATA_DIR", str(tmp_path / "data"))
+    cfg = Config(profiles={"work": ProfileConfig(type="paid", password_store="basic")})
+    pdir = resolve_profile_dir("work", cfg.profiles["work"])
+    ensure_profile_dir(pdir)
+
+    # No running browser -> pass
+    chk_none = _check_browser_flags(cfg)
+    assert chk_none["status"] == "pass"
+
+    # Running browser with legacy/empty launch_flags_hash -> warn
+    write_browser_metadata(
+        pdir,
+        BrowserMetadata(
+            pid=os.getpid(),
+            ws_url="ws://127.0.0.1:9222/devtools/browser/1",
+            proxy_url="socks5://127.0.0.1:1080",
+            timezone="UTC",
+            headed=True,
+            launch_flags_hash="",
+        ),
+    )
+    chk_stale = _check_browser_flags(cfg)
+    assert chk_stale["status"] == "warn"
+    assert "work" in chk_stale["detail"]
+    assert "--profile work" in chk_stale["hint"]
+
+    # Two stale profiles -> hint suggests --all
+    cfg_multi = Config(
+        profiles={
+            "work": ProfileConfig(type="paid", password_store="basic"),
+            "personal": ProfileConfig(type="free", password_store="basic"),
+        }
+    )
+    pdir2 = resolve_profile_dir("personal", cfg_multi.profiles["personal"])
+    ensure_profile_dir(pdir2)
+    write_browser_metadata(
+        pdir2,
+        BrowserMetadata(
+            pid=os.getpid(),
+            ws_url="ws://127.0.0.1:9223/devtools/browser/2",
+            proxy_url="socks5://127.0.0.1:1080",
+            timezone="UTC",
+            headed=True,
+            launch_flags_hash="",
+        ),
+    )
+    chk_multi = _check_browser_flags(cfg_multi)
+    assert chk_multi["status"] == "warn"
+    assert "--all" in chk_multi["hint"]
+
+    # Running browser with matching launch_flags_hash -> pass
+    write_browser_metadata(
+        pdir,
+        BrowserMetadata(
+            pid=os.getpid(),
+            ws_url="ws://127.0.0.1:9222/devtools/browser/1",
+            proxy_url="socks5://127.0.0.1:1080",
+            timezone="UTC",
+            headed=True,
+            launch_flags_hash=compute_launch_flags_hash(extra_args=[], password_store="basic"),
+        ),
+    )
+    chk_ok = _check_browser_flags(cfg)
+    assert chk_ok["status"] == "pass"
+    assert "up to date" in chk_ok["detail"]
