@@ -23,6 +23,7 @@ from .browser_cdp import ensure_cdp_browser, launch_standalone_login, resolve_br
 from .browser_cdp import patch_webrtc_preferences as patch_webrtc_preferences
 from .config import SelectorsConfig, TypingMode, UiMode
 from .dom_extract import (
+    click_locator_resilient,
     ensure_ui_mode,
     is_transient_ui_error,
     prepare_composer_prompt,
@@ -297,7 +298,7 @@ class PlaywrightBackend(GeminiBackend):
 
     async def _click_and_pace(self, loc: Any) -> None:
         await self._wait_actionable(loc)
-        await loc.click()
+        await click_locator_resilient(loc, timeout_ms=5000, force_timeout_ms=3000)
         await self._pace_after_click()
 
     async def _input_prompt(self, page: Any, composer: Any, text: str) -> None:

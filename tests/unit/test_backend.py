@@ -21,10 +21,16 @@ def test_chromium_args_include_proxy_and_webrtc_disable():
     assert "--proxy-server=socks5://localhost:20170" in args
     assert "--force-webrtc-ip-handling-policy=disable_non_proxied_udp" in args
     assert "--enforce-webrtc-ip-permission-check" in args
+    assert "--disable-background-timer-throttling" in args
+    assert "--disable-backgrounding-occluded-windows" in args
+    assert "--disable-renderer-backgrounding" in args
     assert "--remote-debugging-port=0" in args
     assert "--remote-debugging-address=127.0.0.1" in args
     assert "--lang=en-US" in args
     assert "RTCPeerConnection" in WEBRTC_DISABLE_INIT_SCRIPT
+
+    login_args = build_chromium_args("socks5://localhost:20170", remote_debugging_port=None)
+    assert "--disable-backgrounding-occluded-windows" not in login_args
 
 
 def test_patch_webrtc_preferences_preserves_existing_keys(tmp_path):

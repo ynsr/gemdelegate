@@ -409,6 +409,59 @@ async def prepare_composer_prompt(
     return "replaced"
 
 
+async def _locator_actionable_now(loc: Any) -> bool:
+    """Return False if a locator explicitly reports hidden, disabled, or detached."""
+    if hasattr(loc, "is_visible"):
+        try:
+            if not await loc.is_visible():
+                return False
+        except Exception:
+            return False
+    if hasattr(loc, "is_enabled"):
+        try:
+            if not await loc.is_enabled():
+                return False
+        except Exception:
+            return False
+    return True
+
+
+async def click_locator_resilient(
+    loc: Any,
+    *,
+    timeout_ms: int = 5000,
+    force_timeout_ms: int = 3000,
+    allow_js_fallback: bool = False,
+) -> None:
+    """Click a locator, falling back to force/JS click when rAF stability checks stall on occluded windows."""
+    try:
+        try:
+            await loc.click(timeout=timeout_ms)
+            return
+        except TypeError:
+            await loc.click()
+            return
+    except Exception as first_exc:
+        if not await _locator_actionable_now(loc):
+            raise
+        last_exc: Exception = first_exc
+        with contextlib.suppress(TypeError):
+            try:
+                await loc.click(force=True, timeout=force_timeout_ms)
+                return
+            except TypeError:
+                raise
+            except Exception as force_exc:
+                last_exc = force_exc
+        if allow_js_fallback and hasattr(loc, "evaluate"):
+            try:
+                await loc.evaluate("el => el.click()")
+                return
+            except Exception as js_exc:
+                last_exc = js_exc
+        raise last_exc from first_exc
+
+
 async def ensure_ui_mode(
     page: Any,
     mode: str,
@@ -421,6 +474,7 @@ async def ensure_ui_mode(
     verify_poll_s: float = 0.1,
     pace_after_click_s: float = 0.0,
     sleep_fn: Any = None,
+    click_timeout_ms: int = 5000,
 ) -> bool:
     """Ensure Gemini Web is in the requested UI mode ('task' or 'chat'); fail closed when required."""
     import asyncio
@@ -454,18 +508,42 @@ async def ensure_ui_mode(
         with contextlib.suppress(Exception):
             await btn.wait_for(state="visible", timeout=3000)
     try:
-        try:
-            await btn.click(timeout=2000)
-        except TypeError:
-            await btn.click()
-    except Exception as exc:
-        if required:
-            raise GemdelegateError(
-                "GATE_MISMATCH",
-                f"failed to click Gemini {label} mode toggle: {exc}",
-                f"verify {label} mode in the headed window or override {config_key} in config.toml",
-            ) from exc
-        return False
+        await click_locator_resilient(
+            btn,
+            timeout_ms=click_timeout_ms,
+            force_timeout_ms=3000,
+            allow_js_fallback=True,
+        )
+    except Exception as first_exc:
+        # Re-locate once in case Angular re-rendered/detached the toggle during page hydration.
+        refreshed_btn = await first_visible(page, selectors, timeout_ms=3000)
+        if refreshed_btn is not None:
+            if await is_mode_toggle_active(refreshed_btn):
+                return True
+            try:
+                await click_locator_resilient(
+                    refreshed_btn,
+                    timeout_ms=click_timeout_ms,
+                    force_timeout_ms=3000,
+                    allow_js_fallback=True,
+                )
+                btn = refreshed_btn
+            except Exception as retry_exc:
+                if required:
+                    raise GemdelegateError(
+                        "GATE_MISMATCH",
+                        f"failed to click Gemini {label} mode toggle: {retry_exc}",
+                        f"verify {label} mode in the headed window or override {config_key} in config.toml",
+                    ) from retry_exc
+                return False
+        else:
+            if required:
+                raise GemdelegateError(
+                    "GATE_MISMATCH",
+                    f"failed to click Gemini {label} mode toggle: {first_exc}",
+                    f"verify {label} mode in the headed window or override {config_key} in config.toml",
+                ) from first_exc
+            return False
     if pace_after_click_s > 0:
         await _sleep(pace_after_click_s)
     refresh_ms = max(400, len(selectors) * 80)
