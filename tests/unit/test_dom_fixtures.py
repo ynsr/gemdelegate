@@ -1080,7 +1080,7 @@ def test_playwright_backend_composer_timeout_clamping(
         ),
     )
 
-    be = PlaywrightBackend()
+    be = PlaywrightBackend(warmup_reloads=0)
     fake_page = _FakePage()
     recorded_timeouts: list[int] = []
 

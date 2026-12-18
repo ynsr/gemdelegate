@@ -92,6 +92,53 @@ KNOWN_DISMISS_DIALOGS: tuple[KnownDismissDialog, ...] = (
     ),
 )
 
+_WARMUP_MAX_RELOADS = 2
+_WARMUP_IDENTITY_MISSING_MARKER = "could not detect signed-in google account"
+_WARMUP_RECOVERABLE_GATE_MARKERS: tuple[str, ...] = (
+    "could not locate gemini task mode toggle",
+    "could not locate gemini chat mode toggle",
+    "could not locate gemini model picker",
+)
+_TRANSIENT_GOTO_MARKERS: tuple[str, ...] = (
+    "net::err_",
+    "timeout",
+    "timed out",
+    "connection reset",
+    "connection closed",
+    "ssl",
+    "handshake",
+)
+
+
+def _is_recoverable_warmup_error(exc: GemdelegateError) -> bool:
+    """Return True if a pre-submit startup error reflects incomplete cold-page hydration."""
+    msg = exc.message.lower()
+    if exc.code == "UI_SELECTOR_FAILED":
+        return True
+    if exc.code == "ACCOUNT_MISMATCH":
+        return _WARMUP_IDENTITY_MISSING_MARKER in msg
+    if exc.code == "GATE_MISMATCH":
+        return any(marker in msg for marker in _WARMUP_RECOVERABLE_GATE_MARKERS)
+    return False
+
+
+def _is_transient_goto_error(exc: Exception) -> bool:
+    """Return True if page.goto failed with a transient network/TLS/timeout error."""
+    if isinstance(exc, (GemdelegateError, KeyboardInterrupt, asyncio.CancelledError)):
+        return False
+    if isinstance(exc, TimeoutError):
+        return True
+    msg = str(exc).lower()
+    return any(marker in msg for marker in _TRANSIENT_GOTO_MARKERS)
+
+
+class _TransientGotoRetry(Exception):
+    """Internal signal that page.goto failed with a retryable transient error."""
+
+    def __init__(self, cause: Exception) -> None:
+        super().__init__(str(cause))
+        self.cause = cause
+
 WEBRTC_DISABLE_INIT_SCRIPT = """
 (() => {
   const blocked = function() {
@@ -277,6 +324,8 @@ class PlaywrightBackend(GeminiBackend):
         submit_delay_max_s: float = 0.0,
         uniform_fn: Callable[[float, float], float] = random.uniform,
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        warmup_reloads: int = _WARMUP_MAX_RELOADS,
+        warmup_backoff_s: float = 1.0,
     ) -> None:
         self.selectors: SelectorSet = build_selectors(selector_overrides)
         self.pace_after_click_s = max(0.0, float(pace_after_click_s))
@@ -286,6 +335,8 @@ class PlaywrightBackend(GeminiBackend):
         self.submit_delay_max_s = max(self.submit_delay_min_s, float(submit_delay_max_s))
         self._uniform_fn = uniform_fn
         self._sleep_fn = sleep_fn
+        self.warmup_reloads = max(0, int(warmup_reloads))
+        self.warmup_backoff_s = max(0.0, float(warmup_backoff_s))
         self._last_seen_picker: dict[str, str] | None = None
 
     async def _pre_submit_delay(self) -> None:
@@ -468,17 +519,23 @@ class PlaywrightBackend(GeminiBackend):
             return f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
         return parsed.path or raw_url
 
-    async def _check_page_state(self, page: Any, http_statuses: list[tuple[str, int]] | None = None) -> None:
+    def _check_http_and_url_state(self, page: Any, http_statuses: list[tuple[str, int]] | None = None) -> None:
         # 1. Language-independent HTTP response status checks (429 / 403)
         for resp_url, status in list(http_statuses or ()):
             if status == 429:
                 safe_resp_url = self._redact_url(resp_url)
-                raise GemdelegateError("RATE_LIMITED", f"Gemini returned HTTP 429 ({safe_resp_url})",
-                    "wait for rate limit cooldown; do not switch profiles to bypass limits")
+                raise GemdelegateError(
+                    "RATE_LIMITED",
+                    f"Gemini returned HTTP 429 ({safe_resp_url})",
+                    "wait for rate limit cooldown; do not switch profiles to bypass limits",
+                )
             if status == 403 and "gemini.google.com" in resp_url:
                 safe_resp_url = self._redact_url(resp_url)
-                raise GemdelegateError("VERIFICATION_REQUIRED", f"Gemini returned HTTP 403 ({safe_resp_url})",
-                    "inspect the profile in a headed browser and run `gmd profile resume <name>`")
+                raise GemdelegateError(
+                    "VERIFICATION_REQUIRED",
+                    f"Gemini returned HTTP 403 ({safe_resp_url})",
+                    "inspect the profile in a headed browser and run `gmd profile resume <name>`",
+                )
 
         # 2. Language-independent URL redirect checks
         url = str(getattr(page, "url", "") or "")
@@ -492,9 +549,13 @@ class PlaywrightBackend(GeminiBackend):
             )
         if "/sorry/" in path or path == "/sorry":
             raise GemdelegateError(
-                "VERIFICATION_REQUIRED", f"redirected to Google unusual-traffic/CAPTCHA page ({safe_url})",
+                "VERIFICATION_REQUIRED",
+                f"redirected to Google unusual-traffic/CAPTCHA page ({safe_url})",
                 "resolve manually in a headed browser, then run `gmd profile resume <name>`",
             )
+
+    async def _check_page_state(self, page: Any, http_statuses: list[tuple[str, int]] | None = None) -> None:
+        self._check_http_and_url_state(page, http_statuses)
 
         # 3. Language-independent html[lang] check (warn if non-English)
         with contextlib.suppress(Exception):
@@ -538,6 +599,51 @@ class PlaywrightBackend(GeminiBackend):
         observed = await self._extract_account_emails(page)
         marker = read_identity_marker(profile_dir)
         return verify_account_identity(observed, marker, forbidden_emails_sha256)
+
+    async def _check_page_state_fast(
+        self, page: Any, http_statuses: list[tuple[str, int]] | None = None
+    ) -> None:
+        """Fast non-blocking check for fatal HTTP/URL/DOM stop conditions during hydration polling."""
+        self._check_http_and_url_state(page, http_statuses)
+        if await self._any_visible_now(page, self.selectors.verification_indicator):
+            raise GemdelegateError(
+                "VERIFICATION_REQUIRED",
+                "Gemini requested human verification",
+                "resolve manually in a headed browser, then run `gmd profile resume <name>`",
+            )
+        if await self._any_visible_now(page, self.selectors.sign_in_indicator):
+            raise GemdelegateError(
+                "LOGIN_REQUIRED",
+                "Gemini session is not logged in",
+                "run `gmd login --profile <name>`",
+            )
+
+    async def _wait_for_page_identity(
+        self,
+        page: Any,
+        profile_dir: Path,
+        forbidden_emails_sha256: list[str] | None = None,
+        *,
+        timeout_s: float = 15.0,
+        poll_interval_s: float = 0.25,
+        http_statuses: list[tuple[str, int]] | None = None,
+    ) -> str:
+        """Poll for signed-in Google account email during cold page hydration; fail closed on mismatch."""
+        deadline = time.monotonic() + max(0.0, timeout_s)
+        while True:
+            try:
+                return await self._verify_page_identity(page, profile_dir, forbidden_emails_sha256)
+            except GemdelegateError as exc:
+                if (
+                    exc.code != "ACCOUNT_MISMATCH"
+                    or _WARMUP_IDENTITY_MISSING_MARKER not in exc.message.lower()
+                ):
+                    raise
+                await self._check_page_state_fast(page, http_statuses)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise
+                await self._sleep_fn(min(poll_interval_s, remaining))
 
     async def _is_option_enabled(self, item: Any) -> bool:
         if not hasattr(item, "get_attribute"):
@@ -657,7 +763,7 @@ class PlaywrightBackend(GeminiBackend):
             )
 
         picker_started = time.monotonic()
-        btn = await self._first_visible(page, self.selectors.model_picker_button, timeout_ms=5000)
+        btn = await self._first_visible(page, self.selectors.model_picker_button, timeout_ms=10000)
         if btn is None:
             raise await _missing_picker_error(picker_started)
         current_labels = await self._read_picker_labels(btn)
@@ -824,56 +930,123 @@ class PlaywrightBackend(GeminiBackend):
 
                 target_url = chat_url or GEMINI_APP_URL
                 initial_page_url = str(getattr(page, "url", "")).rstrip("/")
-                if initial_page_url != target_url.rstrip("/"):
-                    await page.goto(
-                        target_url,
-                        wait_until="domcontentloaded",
-                        timeout=max(1000, int(page_load_timeout_s * 1000)),
-                    )
-                await self._check_page_state(page, http_statuses)
-                await self._verify_page_identity(page, profile_dir, forbidden_emails_sha256)
-                await self._handle_known_or_unknown_dialogs(page)
+                max_warmup_reloads = self.warmup_reloads
+                warmup_deadline = time.monotonic() + max(1.0, page_load_timeout_s)
+                identity_timeout_s = min(15.0, max(5.0, page_load_timeout_s / 4.0))
+                composer: Any = None
 
-                composer_started = time.monotonic()
-                composer_timeout_ms = min(30000, max(10000, int(page_load_timeout_s * 1000)))
-                composer = await self._first_visible(page, self.selectors.composer, timeout_ms=composer_timeout_ms)
-                if composer is None:
-                    await self._check_page_state(page, http_statuses)
-                    diag = await self._collect_ui_diagnostics(
-                        page,
-                        waited_s=time.monotonic() - composer_started,
-                        host_tags=("input-area-v2",),
-                    )
-                    raise GemdelegateError(
-                        "UI_SELECTOR_FAILED",
-                        f"prompt composer not found{diag}",
-                        "verify session with `gmd status`",
-                    )
+                for warmup_attempt in range(max_warmup_reloads + 1):
+                    try:
+                        if warmup_attempt > 0:
+                            http_statuses.clear()
+                        remaining_budget_s = max(1.0, warmup_deadline - time.monotonic())
+                        goto_timeout_s = page_load_timeout_s if warmup_attempt == 0 else min(
+                            page_load_timeout_s, remaining_budget_s
+                        )
+                        if warmup_attempt > 0 or initial_page_url != target_url.rstrip("/"):
+                            try:
+                                await page.goto(
+                                    target_url,
+                                    wait_until="domcontentloaded",
+                                    timeout=max(1000, int(goto_timeout_s * 1000)),
+                                )
+                            except Exception as goto_exc:
+                                if _is_transient_goto_error(goto_exc):
+                                    raise _TransientGotoRetry(goto_exc) from goto_exc
+                                raise
+                        await self._check_page_state(page, http_statuses)
+                        attempt_identity_timeout_s = (
+                            identity_timeout_s
+                            if warmup_attempt == 0
+                            else min(identity_timeout_s, max(1.0, warmup_deadline - time.monotonic()))
+                        )
+                        await self._wait_for_page_identity(
+                            page,
+                            profile_dir,
+                            forbidden_emails_sha256,
+                            timeout_s=attempt_identity_timeout_s,
+                            http_statuses=http_statuses,
+                        )
+                        await self._handle_known_or_unknown_dialogs(page)
 
-                await ensure_ui_mode(
-                    page,
-                    ui_mode,
-                    task_selectors=self.selectors.task_mode_button,
-                    chat_selectors=self.selectors.chat_mode_button,
-                    first_visible=self._first_visible,
-                    required=chat_url is None and not is_continuation,
-                    pace_after_click_s=self.pace_after_click_s,
-                    sleep_fn=self._sleep_fn,
-                )
-                composer = await self._first_visible(page, self.selectors.composer, timeout_ms=5000) or composer
-                if model is not None:
-                    await self._select_model(page, model)
-                if thinking_level is not None:
-                    await select_thinking_level(
-                        page,
-                        thinking_level,
-                        picker_selectors=self.selectors.model_picker_button,
-                        trigger_selectors=self.selectors.thinking_level_trigger,
-                        option_selectors=self.selectors.thinking_level_option,
-                        first_visible=self._first_visible,
-                        click_and_pace=self._click_and_pace,
-                        is_option_enabled=self._is_option_enabled,
-                    )
+                        composer_started = time.monotonic()
+                        base_composer_ms = min(30000, max(10000, int(page_load_timeout_s * 1000)))
+                        composer_timeout_ms = (
+                            base_composer_ms
+                            if warmup_attempt == 0
+                            else min(base_composer_ms, max(1000, int((warmup_deadline - time.monotonic()) * 1000)))
+                        )
+                        composer = await self._first_visible(
+                            page, self.selectors.composer, timeout_ms=composer_timeout_ms
+                        )
+                        if composer is None:
+                            await self._check_page_state(page, http_statuses)
+                            diag = await self._collect_ui_diagnostics(
+                                page,
+                                waited_s=time.monotonic() - composer_started,
+                                host_tags=("input-area-v2",),
+                            )
+                            raise GemdelegateError(
+                                "UI_SELECTOR_FAILED",
+                                f"prompt composer not found{diag}",
+                                "verify session with `gmd status`",
+                            )
+
+                        await ensure_ui_mode(
+                            page,
+                            ui_mode,
+                            task_selectors=self.selectors.task_mode_button,
+                            chat_selectors=self.selectors.chat_mode_button,
+                            first_visible=self._first_visible,
+                            required=chat_url is None and not is_continuation,
+                            pace_after_click_s=self.pace_after_click_s,
+                            sleep_fn=self._sleep_fn,
+                        )
+                        composer = await self._first_visible(page, self.selectors.composer, timeout_ms=5000) or composer
+                        if model is not None:
+                            await self._select_model(page, model)
+                        if thinking_level is not None:
+                            await select_thinking_level(
+                                page,
+                                thinking_level,
+                                picker_selectors=self.selectors.model_picker_button,
+                                trigger_selectors=self.selectors.thinking_level_trigger,
+                                option_selectors=self.selectors.thinking_level_option,
+                                first_visible=self._first_visible,
+                                click_and_pace=self._click_and_pace,
+                                is_option_enabled=self._is_option_enabled,
+                            )
+                        break
+                    except GemdelegateError as exc:
+                        if (
+                            warmup_attempt < max_warmup_reloads
+                            and _is_recoverable_warmup_error(exc)
+                            and time.monotonic() < warmup_deadline
+                        ):
+                            print(
+                                f"warning: Gemini page warm-up incomplete ({exc.code}: {exc.message}); "
+                                f"reloading (attempt {warmup_attempt + 1}/{max_warmup_reloads})",
+                                file=sys.stderr,
+                            )
+                            if self.warmup_backoff_s > 0.0:
+                                await self._sleep_fn(
+                                    min(self.warmup_backoff_s, max(0.0, warmup_deadline - time.monotonic()))
+                                )
+                            continue
+                        raise
+                    except _TransientGotoRetry as retry_exc:
+                        if warmup_attempt < max_warmup_reloads and time.monotonic() < warmup_deadline:
+                            print(
+                                f"warning: Gemini page load hit transient error ({retry_exc.cause}); "
+                                f"reloading (attempt {warmup_attempt + 1}/{max_warmup_reloads})",
+                                file=sys.stderr,
+                            )
+                            if self.warmup_backoff_s > 0.0:
+                                await self._sleep_fn(
+                                    min(self.warmup_backoff_s, max(0.0, warmup_deadline - time.monotonic()))
+                                )
+                            continue
+                        raise retry_exc.cause from None
 
                 before_count, _before_last_fp = await snapshot_responses(page, self.selectors.response_container)
                 before_activity_count = await snapshot_activity_containers(page)

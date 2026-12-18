@@ -2754,3 +2754,507 @@ def test_write_failure_diagnostic_enriches_viewport_probes_stderr_and_screenshot
     assert data["context"]["last_seen_picker"]["inner_text"] == "GeminiNeon"
     assert "bad_obj" not in data["context"]["last_seen_picker"]
     assert data["context"]["last_seen_picker"]["nested_pii"] == ["[email]"]
+
+
+def test_wait_for_page_identity_polls_cold_hydration_and_fails_closed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from gemdelegate.backend import PlaywrightBackend
+    from gemdelegate.safety import hash_email, write_identity_marker
+
+    write_identity_marker(tmp_path, "side@example.com")
+    sleeps: list[float] = []
+
+    async def _fast_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    be = PlaywrightBackend(sleep_fn=_fast_sleep)
+
+    class _HydratingPage:
+        url = "https://gemini.google.com/app"
+
+        def locator(self, _sel: str) -> Any:
+            class _Loc:
+                first = property(lambda self: self)
+
+                async def is_visible(self) -> bool:
+                    return False
+
+            return _Loc()
+
+    # 1. Account email appears on 3rd poll -> succeeds without raising ACCOUNT_MISMATCH
+    calls = 0
+
+    async def _extract_delayed(_page: Any) -> list[str]:
+        nonlocal calls
+        calls += 1
+        return [] if calls < 3 else ["side@example.com"]
+
+    monkeypatch.setattr(be, "_extract_account_emails", _extract_delayed)
+    assert (
+        asyncio.run(be._wait_for_page_identity(_HydratingPage(), tmp_path, timeout_s=2.0, poll_interval_s=0.05))
+        == "side@example.com"
+    )
+    assert calls == 3 and len(sleeps) == 2
+
+    # 2. Wrong account detected -> fails closed immediately with 0 sleeps
+    sleeps.clear()
+
+    async def _extract_wrong(_page: Any) -> list[str]:
+        return ["other@example.com"]
+
+    monkeypatch.setattr(be, "_extract_account_emails", _extract_wrong)
+    with pytest.raises(GemdelegateError) as exc_wrong:
+        asyncio.run(be._wait_for_page_identity(_HydratingPage(), tmp_path, timeout_s=2.0, poll_interval_s=0.05))
+    assert exc_wrong.value.code == "ACCOUNT_MISMATCH"
+    assert "does not match" in exc_wrong.value.message
+    assert sleeps == []
+
+    # 3. Forbidden account detected -> fails closed immediately
+    forbidden = [hash_email("side@example.com")]
+
+    async def _extract_side(_page: Any) -> list[str]:
+        return ["side@example.com"]
+
+    monkeypatch.setattr(be, "_extract_account_emails", _extract_side)
+    with pytest.raises(GemdelegateError) as exc_forb:
+        asyncio.run(
+            be._wait_for_page_identity(_HydratingPage(), tmp_path, forbidden, timeout_s=2.0, poll_interval_s=0.05)
+        )
+    assert exc_forb.value.code == "ACCOUNT_MISMATCH"
+    assert "forbidden" in exc_forb.value.message
+    assert sleeps == []
+
+    # 4. Missing identity marker -> fails closed immediately
+    empty_dir = tmp_path / "no_marker"
+    empty_dir.mkdir()
+    with pytest.raises(GemdelegateError) as exc_nomarker:
+        asyncio.run(be._wait_for_page_identity(_HydratingPage(), empty_dir, timeout_s=2.0, poll_interval_s=0.05))
+    assert exc_nomarker.value.code == "ACCOUNT_MISMATCH"
+    assert "no identity marker" in exc_nomarker.value.message
+    assert sleeps == []
+
+    # 5. Redirect to accounts.google.com while waiting -> fails fast with LOGIN_REQUIRED
+    async def _extract_empty(_page: Any) -> list[str]:
+        return []
+
+    monkeypatch.setattr(be, "_extract_account_emails", _extract_empty)
+    sign_in_page = _HydratingPage()
+    sign_in_page.url = "https://accounts.google.com/v3/signin"
+    with pytest.raises(GemdelegateError) as exc_login:
+        asyncio.run(be._wait_for_page_identity(sign_in_page, tmp_path, timeout_s=2.0, poll_interval_s=0.05))
+    assert exc_login.value.code == "LOGIN_REQUIRED"
+    assert sleeps == []
+
+    # 6. HTTP 429 during polling -> fails fast with RATE_LIMITED
+    with pytest.raises(GemdelegateError) as exc_429:
+        asyncio.run(
+            be._wait_for_page_identity(
+                _HydratingPage(),
+                tmp_path,
+                timeout_s=2.0,
+                poll_interval_s=0.05,
+                http_statuses=[("https://gemini.google.com/app", 429)],
+            )
+        )
+    assert exc_429.value.code == "RATE_LIMITED"
+    assert sleeps == []
+
+
+@pytest.mark.parametrize(
+    "failure_kind",
+    ["missing_identity", "missing_task_toggle", "missing_model_picker", "goto_ssl_error"],
+)
+def test_ask_warmup_reloads_and_recovers_from_cold_page_hydration_errors(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, failure_kind: str
+) -> None:
+    import sys
+    import types
+
+    import gemdelegate.backend as backend_mod
+    from gemdelegate.backend import PlaywrightBackend
+    from gemdelegate.browser_cdp import BrowserMetadata
+
+    goto_calls: list[str] = []
+    responses: list[str] = []
+
+    class _FakeRespLoc:
+        def __init__(self, items: list[str]) -> None:
+            self._items = items
+
+        async def count(self) -> int:
+            return len(self._items)
+
+        def nth(self, idx: int) -> Any:
+            text = self._items[idx]
+
+            class _Item:
+                async def inner_text(self) -> str:
+                    return text
+
+            return _Item()
+
+    class _FakeComposer:
+        async def click(self) -> None:
+            return None
+
+        async def fill(self, _text: str) -> None:
+            return None
+
+        async def press(self, _key: str) -> None:
+            responses.append("Recovered reply")
+
+    class _FakePage:
+        def __init__(self) -> None:
+            self.url = "https://gemini.google.com/app"
+
+        async def goto(self, url: str, **_kw: object) -> None:
+            goto_calls.append(url)
+            if failure_kind == "goto_ssl_error" and len(goto_calls) == 1:
+                raise RuntimeError("Page.goto: net::ERR_CONNECTION_CLOSED")
+            self.url = url
+
+        def locator(self, sel: str) -> Any:
+            if "message-content" in sel or "model-response" in sel:
+                return _FakeRespLoc(responses)
+            return _FakeRespLoc([])
+
+        async def close(self) -> None:
+            return None
+
+    fake_page = _FakePage()
+    if failure_kind == "goto_ssl_error":
+        fake_page.url = "about:blank"
+
+    class _FakeBrowser:
+        async def close(self) -> None:
+            return None
+
+    class _FakeChromium:
+        executable_path = "/fake/chrome"
+
+        async def connect_over_cdp(self, _ws: str) -> _FakeBrowser:
+            return _FakeBrowser()
+
+    class _FakePW:
+        chromium = _FakeChromium()
+
+        async def __aenter__(self) -> _FakePW:
+            return self
+
+        async def __aexit__(self, *_a: object) -> None:
+            return None
+
+    fake_mod = types.ModuleType("playwright.async_api")
+    fake_mod.async_playwright = lambda: _FakePW()  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "playwright.async_api", fake_mod)
+    monkeypatch.setattr(
+        backend_mod,
+        "ensure_cdp_browser",
+        lambda *_a, **_kw: BrowserMetadata(
+            pid=1, ws_url="ws://127.0.0.1:9222/1", proxy_url="socks5://127.0.0.1:1", timezone="UTC"
+        ),
+    )
+
+    async def _fast_sleep(_d: float) -> None:
+        return None
+
+    be = PlaywrightBackend(sleep_fn=_fast_sleep, warmup_reloads=2, warmup_backoff_s=0.0)
+    composer = _FakeComposer()
+    ident_attempts = 0
+    mode_attempts = 0
+    model_attempts = 0
+
+    async def _acq(*_a: object, **_kw: object) -> tuple[Any, bool]:
+        return fake_page, False
+
+    async def _noop(*_a: object, **_kw: object) -> None:
+        return None
+
+    async def _wait_ident(*_a: object, **_kw: object) -> str:
+        nonlocal ident_attempts
+        ident_attempts += 1
+        if failure_kind == "missing_identity" and ident_attempts == 1:
+            raise GemdelegateError(
+                "ACCOUNT_MISMATCH",
+                "could not detect signed-in Google account on the Gemini page",
+                "verify login",
+            )
+        return "side@example.com"
+
+    async def _ensure_mode(*_a: object, **_kw: object) -> bool:
+        nonlocal mode_attempts
+        mode_attempts += 1
+        if failure_kind == "missing_task_toggle" and mode_attempts == 1:
+            raise GemdelegateError(
+                "GATE_MISMATCH",
+                "could not locate Gemini Task mode toggle",
+                "verify Task mode",
+            )
+        return True
+
+    async def _sel_model(*_a: object, **_kw: object) -> None:
+        nonlocal model_attempts
+        model_attempts += 1
+        if failure_kind == "missing_model_picker" and model_attempts == 1:
+            raise GemdelegateError(
+                "GATE_MISMATCH",
+                "could not locate Gemini model picker (url=https://gemini.google.com/app)",
+                "check selectors",
+            )
+
+    async def _fv(_page: Any, sels: tuple[str, ...], timeout_ms: int = 3000) -> Any:
+        if sels == be.selectors.composer:
+            return composer
+        return None
+
+    async def _any_vis(_page: Any, _sels: tuple[str, ...]) -> bool:
+        return False
+
+    monkeypatch.setattr(be, "_acquire_page", _acq)
+    monkeypatch.setattr(be, "_check_page_state", _noop)
+    monkeypatch.setattr(be, "_wait_for_page_identity", _wait_ident)
+    monkeypatch.setattr(be, "_handle_known_or_unknown_dialogs", _noop)
+    monkeypatch.setattr(be, "_first_visible", _fv)
+    monkeypatch.setattr(be, "_any_visible_now", _any_vis)
+    monkeypatch.setattr(be, "_select_model", _sel_model)
+    monkeypatch.setattr(backend_mod, "ensure_ui_mode", _ensure_mode)
+
+    ans = asyncio.run(
+        be.ask(
+            prompt="hello",
+            profile_dir=tmp_path,
+            proxy_url="socks5://127.0.0.1:1",
+            timezone="UTC",
+            model="Neon" if failure_kind == "missing_model_picker" else None,
+            chat_url=None,
+            timeout_s=5.0,
+            poll_interval_ms=5,
+            settle_ms=0,
+            headed=True,
+            max_concurrency=1,
+            page_load_timeout_s=30.0,
+        )
+    )
+    assert ans.response == "Recovered reply"
+    expected_gotos = 2 if failure_kind == "goto_ssl_error" else 1
+    assert len(goto_calls) == expected_gotos
+
+
+@pytest.mark.parametrize(
+    ("code", "message"),
+    [
+        ("LOGIN_REQUIRED", "Gemini session is not logged in"),
+        ("VERIFICATION_REQUIRED", "Gemini requested human verification"),
+        ("RATE_LIMITED", "Gemini returned HTTP 429"),
+        ("ACCOUNT_MISMATCH", "signed-in Google account does not match the profile identity marker"),
+        ("GATE_MISMATCH", "no selectable model matched ['Pro']"),
+    ],
+)
+def test_ask_warmup_does_not_retry_fatal_or_non_hydration_errors(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, code: str, message: str
+) -> None:
+    import sys
+    import types
+
+    import gemdelegate.backend as backend_mod
+    from gemdelegate.backend import PlaywrightBackend
+    from gemdelegate.browser_cdp import BrowserMetadata
+
+    goto_calls: list[str] = []
+
+    class _FakePage:
+        url = "https://gemini.google.com/app"
+
+        async def goto(self, url: str, **_kw: object) -> None:
+            goto_calls.append(url)
+
+        async def close(self) -> None:
+            return None
+
+    class _FakeBrowser:
+        async def close(self) -> None:
+            return None
+
+    class _FakeChromium:
+        executable_path = "/fake/chrome"
+
+        async def connect_over_cdp(self, _ws: str) -> _FakeBrowser:
+            return _FakeBrowser()
+
+    class _FakePW:
+        chromium = _FakeChromium()
+
+        async def __aenter__(self) -> _FakePW:
+            return self
+
+        async def __aexit__(self, *_a: object) -> None:
+            return None
+
+    fake_mod = types.ModuleType("playwright.async_api")
+    fake_mod.async_playwright = lambda: _FakePW()  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "playwright.async_api", fake_mod)
+    monkeypatch.setattr(
+        backend_mod,
+        "ensure_cdp_browser",
+        lambda *_a, **_kw: BrowserMetadata(
+            pid=1, ws_url="ws://127.0.0.1:9222/1", proxy_url="socks5://127.0.0.1:1", timezone="UTC"
+        ),
+    )
+
+    async def _fast_sleep(_d: float) -> None:
+        return None
+
+    be = PlaywrightBackend(sleep_fn=_fast_sleep, warmup_reloads=2, warmup_backoff_s=0.0)
+    fake_page = _FakePage()
+    attempts = 0
+
+    async def _acq(*_a: object, **_kw: object) -> tuple[Any, bool]:
+        return fake_page, False
+
+    async def _fail(*_a: object, **_kw: object) -> None:
+        nonlocal attempts
+        attempts += 1
+        raise GemdelegateError(code, message, "")
+
+    monkeypatch.setattr(be, "_acquire_page", _acq)
+    monkeypatch.setattr(be, "_check_page_state", _fail)
+
+    with pytest.raises(GemdelegateError) as exc_info:
+        asyncio.run(
+            be.ask(
+                prompt="hello",
+                profile_dir=tmp_path,
+                proxy_url="socks5://127.0.0.1:1",
+                timezone="UTC",
+                model=None,
+                chat_url=None,
+                timeout_s=5.0,
+                poll_interval_ms=5,
+                settle_ms=0,
+                headed=True,
+                max_concurrency=1,
+            )
+        )
+    assert exc_info.value.code == code
+    assert attempts == 1
+    assert goto_calls == []
+
+
+def test_ask_warmup_exhaustion_bare_timeout_and_non_goto_isolation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import sys
+    import types
+
+    import gemdelegate.backend as backend_mod
+    from gemdelegate.backend import PlaywrightBackend, _is_transient_goto_error
+    from gemdelegate.browser_cdp import BrowserMetadata
+
+    assert _is_transient_goto_error(TimeoutError()) is True
+
+    goto_timeouts: list[int] = []
+
+    class _FakePage:
+        url = "about:blank"
+
+        async def goto(self, _url: str, **kw: object) -> None:
+            goto_timeouts.append(int(kw.get("timeout", 0)))  # type: ignore[arg-type]
+            raise TimeoutError()
+
+        async def close(self) -> None:
+            return None
+
+    class _FakeBrowser:
+        async def close(self) -> None:
+            return None
+
+    class _FakeChromium:
+        executable_path = "/fake/chrome"
+
+        async def connect_over_cdp(self, _ws: str) -> _FakeBrowser:
+            return _FakeBrowser()
+
+    class _FakePW:
+        chromium = _FakeChromium()
+
+        async def __aenter__(self) -> _FakePW:
+            return self
+
+        async def __aexit__(self, *_a: object) -> None:
+            return None
+
+    fake_mod = types.ModuleType("playwright.async_api")
+    fake_mod.async_playwright = lambda: _FakePW()  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "playwright.async_api", fake_mod)
+    monkeypatch.setattr(
+        backend_mod,
+        "ensure_cdp_browser",
+        lambda *_a, **_kw: BrowserMetadata(
+            pid=1, ws_url="ws://127.0.0.1:9222/1", proxy_url="socks5://127.0.0.1:1", timezone="UTC"
+        ),
+    )
+
+    async def _fast_sleep(_d: float) -> None:
+        return None
+
+    # 1. Bare TimeoutError on page.goto retries up to warmup_reloads then re-raises TimeoutError
+    be = PlaywrightBackend(sleep_fn=_fast_sleep, warmup_reloads=2, warmup_backoff_s=0.0)
+    fake_page = _FakePage()
+
+    async def _acq(*_a: object, **_kw: object) -> tuple[Any, bool]:
+        return fake_page, False
+
+    monkeypatch.setattr(be, "_acquire_page", _acq)
+
+    with pytest.raises(TimeoutError):
+        asyncio.run(
+            be.ask(
+                prompt="hello",
+                profile_dir=tmp_path,
+                proxy_url="socks5://127.0.0.1:1",
+                timezone="UTC",
+                model=None,
+                chat_url=None,
+                timeout_s=5.0,
+                poll_interval_ms=5,
+                settle_ms=0,
+                headed=True,
+                max_concurrency=1,
+                page_load_timeout_s=10.0,
+            )
+        )
+    assert len(goto_timeouts) == 3  # initial attempt + 2 reloads
+
+    # 2. Non-goto TimeoutError (e.g. inside _handle_known_or_unknown_dialogs) is NOT misclassified as goto reload
+    goto_timeouts.clear()
+    fake_page.url = "https://gemini.google.com/app"
+
+    async def _noop(*_a: object, **_kw: object) -> str:
+        return "side@example.com"
+
+    async def _boom_dialog(_page: Any) -> bool:
+        raise RuntimeError("dialog timeout waiting for inner_text")
+
+    monkeypatch.setattr(be, "_check_page_state", _noop)
+    monkeypatch.setattr(be, "_wait_for_page_identity", _noop)
+    monkeypatch.setattr(be, "_handle_known_or_unknown_dialogs", _boom_dialog)
+
+    with pytest.raises(RuntimeError, match="dialog timeout"):
+        asyncio.run(
+            be.ask(
+                prompt="hello",
+                profile_dir=tmp_path,
+                proxy_url="socks5://127.0.0.1:1",
+                timezone="UTC",
+                model=None,
+                chat_url=None,
+                timeout_s=5.0,
+                poll_interval_ms=5,
+                settle_ms=0,
+                headed=True,
+                max_concurrency=1,
+                page_load_timeout_s=10.0,
+            )
+        )
+    assert goto_timeouts == []
