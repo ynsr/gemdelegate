@@ -99,6 +99,38 @@ _CDP_BACKGROUND_ARGS = [
     "--disable-backgrounding-occluded-windows",
     "--disable-renderer-backgrounding",
 ]
+_DEFAULT_HEADLESS_WINDOW_SIZE = "--window-size=1440,900"
+
+
+def _headless_window_size_args(
+    *,
+    extra_args: list[str] | None = None,
+    headed: bool = True,
+) -> list[str]:
+    """Use a desktop viewport in headless mode so Gemini does not render its mobile layout.
+
+    Chromium's ``--headless=new`` defaults to 800x600, which triggers Gemini's
+    ``is-mobile`` layout (removing desktop selectors like ``bard-mode-menu-button``
+    and concatenating mobile mode-picker text).
+    """
+    if headed:
+        return []
+    for arg in extra_args or ():
+        if arg == "--window-size" or arg.startswith("--window-size="):
+            return []
+    return [_DEFAULT_HEADLESS_WINDOW_SIZE]
+
+
+def has_missing_keyring_env(
+    password_store: str = "basic",
+    *,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """Return True on Linux when password_store='auto' lacks a D-Bus session keyring env."""
+    if not sys.platform.startswith("linux") or password_store != "auto":
+        return False
+    source_env = os.environ if env is None else env
+    return not bool(source_env.get("DBUS_SESSION_BUS_ADDRESS", "").strip())
 
 
 def _wayland_x11_fallback_args(
@@ -148,7 +180,8 @@ def compute_launch_flags_hash(
     """
     base = [a for a in BASE_LAUNCH_ARGS if password_store == "basic" or not a.startswith("--password-store=")]
     ozone = _wayland_x11_fallback_args(extra_args=extra_args, headed=headed)
-    flags = [*base, *_CDP_BACKGROUND_ARGS, *ozone, *(extra_args or ())]
+    window_size = _headless_window_size_args(extra_args=extra_args, headed=headed)
+    flags = [*base, *_CDP_BACKGROUND_ARGS, *ozone, *window_size, *(extra_args or ())]
     payload = "\x00".join(flags).encode("utf-8")
     return hashlib.sha256(payload).hexdigest()[:16]
 
@@ -183,6 +216,7 @@ def build_chromium_args(
             [
                 *_CDP_BACKGROUND_ARGS,
                 *_wayland_x11_fallback_args(extra_args=extra_args, headed=headed),
+                *_headless_window_size_args(extra_args=extra_args, headed=headed),
                 "--remote-debugging-address=127.0.0.1",
                 f"--remote-debugging-port={remote_debugging_port}",
             ]
@@ -460,6 +494,7 @@ def ensure_cdp_browser(
     profile_name: str = "",
 ) -> BrowserMetadata:
     redacted_proxy = redact_proxy_url(proxy_url)
+    display_name = profile_name or profile_dir.name
     with browser_lock(profile_dir):
         meta = read_browser_metadata(profile_dir)
         if (
@@ -470,13 +505,25 @@ def ensure_cdp_browser(
             and is_cdp_endpoint_alive(meta.ws_url)
         ):
             if has_stale_launch_flags(meta, extra_args=extra_args, password_store=password_store):
-                display_name = profile_name or profile_dir.name
-                print(
-                    f"warning: managed Chrome for {display_name!r} (pid={meta.pid}) was started with "
-                    f"older launch flags; run `gmd browser stop --profile {display_name}` when convenient",
-                    file=sys.stderr,
-                )
-            return meta
+                other_slots = active_slot_count(profile_dir, max_concurrency)
+                if other_slots <= 1 and meta.pid != os.getpid():
+                    print(
+                        f"notice: restarting idle managed Chrome for {display_name!r} (pid={meta.pid}) "
+                        "to apply updated launch flags",
+                        file=sys.stderr,
+                    )
+                    stop_browser_process(meta.pid)
+                    clear_browser_metadata(profile_dir)
+                    meta = None
+                else:
+                    print(
+                        f"warning: managed Chrome for {display_name!r} (pid={meta.pid}) was started with "
+                        f"older launch flags; run `gmd browser stop --profile {display_name}` when convenient",
+                        file=sys.stderr,
+                    )
+                    return meta
+            else:
+                return meta
         if meta is not None:
             _wait_for_other_slots_to_drain(
                 profile_dir,
@@ -486,6 +533,12 @@ def ensure_cdp_browser(
             )
             stop_browser_process(meta.pid)
             clear_browser_metadata(profile_dir)
+        if has_missing_keyring_env(password_store):
+            print(
+                f"warning: profile {display_name!r} uses password_store='auto' without "
+                "DBUS_SESSION_BUS_ADDRESS; Chrome may not decrypt saved cookies in non-desktop/headless shells",
+                file=sys.stderr,
+            )
         return spawn_cdp_browser(
             profile_dir,
             proxy_url=proxy_url,

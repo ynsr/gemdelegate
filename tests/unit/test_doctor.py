@@ -258,3 +258,20 @@ def test_doctor_browser_flags_check_warns_on_stale_running_browser(tmp_path: Pat
     chk_ok = _check_browser_flags(cfg)
     assert chk_ok["status"] == "pass"
     assert "up to date" in chk_ok["detail"]
+
+
+def test_doctor_keyring_env_check_warns_without_dbus(monkeypatch) -> None:
+    from gemdelegate.config import Config, ProfileConfig
+    from gemdelegate.doctor import _check_keyring_env
+
+    monkeypatch.setattr("gemdelegate.browser_cdp.sys.platform", "linux")
+    cfg_auto = Config(profiles={"work": ProfileConfig(type="paid", password_store="auto")})
+
+    monkeypatch.delenv("DBUS_SESSION_BUS_ADDRESS", raising=False)
+    chk_warn = _check_keyring_env(cfg_auto)
+    assert chk_warn["status"] == "warn"
+    assert "work" in chk_warn["detail"]
+
+    monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus")
+    chk_ok = _check_keyring_env(cfg_auto)
+    assert chk_ok["status"] == "pass"

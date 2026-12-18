@@ -1,7 +1,7 @@
 CMD ?= .venv/bin/gmd
 UV_NO_PROXY := env -u http_proxy -u https_proxy -u all_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY uv
 
-.PHONY: check live-smoke
+.PHONY: check live-smoke live-smoke-headless
 check:
 	$(UV_NO_PROXY) sync -q
 	uv run ruff check .
@@ -12,3 +12,6 @@ check:
 
 live-smoke:
 	uv run -- pytest -o addopts="-q -s" -m live tests/test_live_smoke.py
+
+live-smoke-headless:
+	GEMDELEGATE_LIVE_HEADLESS=1 uv run -- pytest -o addopts="-q -s" -m live tests/test_live_smoke.py -k headless
