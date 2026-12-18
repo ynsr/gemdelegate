@@ -95,6 +95,7 @@ def _tail_stderr(stderr_file: Any) -> str:
 
 
 _CDP_BACKGROUND_ARGS = [
+    "--disable-extensions",
     "--disable-background-timer-throttling",
     "--disable-backgrounding-occluded-windows",
     "--disable-renderer-backgrounding",
@@ -475,6 +476,7 @@ def spawn_cdp_browser(
         timezone=timezone,
         headed=headed,
         launch_flags_hash=flags_hash,
+        last_used_at=time.time(),
     )
     write_browser_metadata(profile_dir, meta)
     return meta
@@ -667,9 +669,11 @@ def close_profile_browser(profile_dir: Path) -> None:
             stop_browser_process(orphan_pid)
         with contextlib.suppress(OSError):
             (profile_dir / "DevToolsActivePort").unlink()
+        with contextlib.suppress(OSError):
+            (profile_dir / ".runner-lease.json").unlink()
 
 
-def shutdown_idle_browser(profile_dir: Path, max_concurrency: int) -> None:
+def shutdown_idle_browser(profile_dir: Path, max_concurrency: int) -> bool:
     with browser_lock(profile_dir):
         if active_slot_count(profile_dir, max_concurrency) == 0:
             meta = read_browser_metadata(profile_dir)
@@ -681,3 +685,7 @@ def shutdown_idle_browser(profile_dir: Path, max_concurrency: int) -> None:
                 stop_browser_process(orphan_pid)
             with contextlib.suppress(OSError):
                 (profile_dir / "DevToolsActivePort").unlink()
+            with contextlib.suppress(OSError):
+                (profile_dir / ".runner-lease.json").unlink()
+            return True
+    return False

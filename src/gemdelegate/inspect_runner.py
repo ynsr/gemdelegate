@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 from collections.abc import Callable, Coroutine
 from pathlib import Path
 from typing import Any
@@ -13,6 +14,7 @@ from filelock import FileLock, Timeout
 
 from .backend import GEMINI_APP_URL, PlaywrightBackend
 from .browser_cdp import ensure_cdp_browser, resolve_browser_binary
+from .browser_reaper import clear_runner_lease, spawn_idle_reaper, write_runner_lease
 from .config import Config, ProfileConfig
 from .dom_inspect import (
     CONFIG_FIELDS,
@@ -25,7 +27,7 @@ from .dom_inspect import (
     write_selectors_config,
 )
 from .errors import GemdelegateError
-from .locking import active_slot_count, read_browser_metadata, try_acquire_slot
+from .locking import active_slot_count, read_browser_metadata, touch_browser_last_used, try_acquire_slot
 from .pool import resolve_profile_for_status
 from .proxy import redact_proxy_url, resolve_proxy_url, verify_proxy_running
 from .safety import assert_profile_not_halted
@@ -74,6 +76,7 @@ async def browse_and_inspect(
             f"profile {profile_name!r} has active requests; cannot inspect DOM concurrently",
             "wait for active requests to finish before running `gmd inspect-dom`",
         )
+    write_runner_lease(profile_dir)
 
     page: Any = None
     resp_handler: Callable[[Any], None] | None = None
@@ -141,9 +144,19 @@ async def browse_and_inspect(
                 with contextlib.suppress(Exception):
                     await browser.close()
     finally:
+        clear_runner_lease(profile_dir, pid=os.getpid())
         lease.release()
         if browser_touched and (not cfg.browser.keep_alive or not authenticated):
             be.shutdown_if_idle(profile_dir, prof.max_concurrency)
+        elif browser_touched and cfg.browser.keep_alive and authenticated:
+            touch_browser_last_used(profile_dir)
+            spawn_idle_reaper(
+                profile_dir,
+                max_concurrency=prof.max_concurrency,
+                idle_stop_s=cfg.browser.idle_stop_s,
+                watchdog_pct=cfg.browser.idle_cpu_watchdog_pct,
+                watchdog_s=cfg.browser.idle_cpu_watchdog_s,
+            )
 
 
 def execute_inspect(

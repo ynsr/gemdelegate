@@ -18,9 +18,15 @@ from .browser_cdp import (
     has_stale_launch_flags,
     resolve_browser_binary,
 )
+from .browser_reaper import (
+    find_profile_browser_pids,
+    read_proc_table,
+    read_runner_lease,
+    spawn_idle_reaper,
+)
 from .config import Config, ProfileConfig, resolve_profile_dir
 from .errors import GemdelegateError
-from .locking import read_browser_metadata
+from .locking import active_slot_count, is_pid_alive, read_browser_metadata, touch_browser_last_used
 from .proxy import redact_proxy_url, resolve_proxy_url, verify_proxy_running
 from .setup_mcp import default_antigravity_mcp_config
 from .task_queue import check_gembridge_health
@@ -123,6 +129,43 @@ def _check_browser_flags(cfg: Config) -> dict[str, Any]:
     if running == 0:
         return _make_check("browser_flags", "pass", "no running managed browser")
     return _make_check("browser_flags", "pass", f"{running} running managed browser(s) up to date")
+
+
+def _check_browser_idle(cfg: Config) -> dict[str, Any]:
+    import time
+
+    proc_table = read_proc_table()
+    now = time.time()
+    issues: list[str] = []
+    for name, prof in cfg.profiles.items():
+        pdir = resolve_profile_dir(name, prof)
+        slots = active_slot_count(pdir, prof.max_concurrency)
+        if slots > 0:
+            continue
+        meta = read_browser_metadata(pdir)
+        pids = find_profile_browser_pids(pdir, proc_table=proc_table)
+        lease = read_runner_lease(pdir)
+        dead_lease = lease is not None and not is_pid_alive(lease.pid)
+        if meta is None and pids:
+            issues.append(f"{name} (orphaned pid={pids[0]})")
+        elif meta is not None and dead_lease:
+            issues.append(f"{name} (dead runner lease, pid={meta.pid})")
+        elif (
+            meta is not None
+            and cfg.browser.idle_stop_s > 0
+            and meta.last_used_at is not None
+            and (now - meta.last_used_at) >= cfg.browser.idle_stop_s
+        ):
+            age = int(now - meta.last_used_at)
+            issues.append(f"{name} (idle {age}s >= {cfg.browser.idle_stop_s}s, pid={meta.pid})")
+    if issues:
+        return _make_check(
+            "browser_idle",
+            "warn",
+            f"orphaned or idle-expired browser(s): {', '.join(issues)}",
+            hint="run `gmd browser reap` (or `gmd browser stop --all`) to reclaim idle/orphaned Chrome processes",
+        )
+    return _make_check("browser_idle", "pass", "no orphaned or idle-expired profile browsers")
 
 
 def _check_profile_permissions(cfg: Config) -> dict[str, Any]:
@@ -296,6 +339,7 @@ def run_doctor(
             _make_check("config", "pass", f"{len(cfg.profiles)} profile(s) configured"),
             _check_profile_permissions(cfg),
             _check_browser_flags(cfg),
+            _check_browser_idle(cfg),
             _check_keyring_env(cfg),
         ]
     )
@@ -361,6 +405,15 @@ def run_doctor(
                     profile_name=prof_name,
                 )
             )
+            if cfg.browser.keep_alive and authed:
+                touch_browser_last_used(pdir)
+                spawn_idle_reaper(
+                    pdir,
+                    max_concurrency=prof.max_concurrency,
+                    idle_stop_s=cfg.browser.idle_stop_s,
+                    watchdog_pct=cfg.browser.idle_cpu_watchdog_pct,
+                    watchdog_s=cfg.browser.idle_cpu_watchdog_s,
+                )
             checks.append(
                 _make_check(
                     "auth",

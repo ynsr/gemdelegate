@@ -40,8 +40,8 @@ def register_cli_help_catalog() -> None:
                 " -> profile use/rotate -> profile resume -> profile remove",
             ),
             "browser": GroupMeta(
-                "Inspect and stop long-lived profile browser processes.",
-                "browser status -> browser stop",
+                "Inspect, reap, and stop long-lived profile browser processes.",
+                "browser status -> browser reap -> browser stop",
             ),
             "task": GroupMeta(
                 "Inspect and cancel queued MCP tasks.",
@@ -138,7 +138,7 @@ def register_cli_help_catalog() -> None:
                 examples=("gmd setup", "gmd setup --json"),
             ),
             "profile": HelpMeta(summary="Manage browser profiles.", panel="Management"),
-            "browser": HelpMeta(summary="Inspect and stop long-lived profile browsers.", panel="Management"),
+            "browser": HelpMeta(summary="Inspect, reap, and stop long-lived profile browsers.", panel="Management"),
             "task": HelpMeta(summary="Inspect and cancel queued MCP tasks.", panel="Management"),
             "completions": HelpMeta(summary="Generate shell completion scripts.", panel="Management"),
             "profile list": HelpMeta(
@@ -215,6 +215,15 @@ def register_cli_help_catalog() -> None:
                 examples=(
                     "gmd browser stop --profile work",
                     "gmd browser stop --all --json",
+                ),
+            ),
+            "browser reap": HelpMeta(
+                summary="Reap orphaned, dead-CDP, or idle-expired profile browsers (safe no-op if active).",
+                safety=("mutates-local", "idempotent"),
+                key_flags="--profile/-p, --idle, --json",
+                examples=(
+                    "gmd browser reap --json",
+                    "gmd browser reap --profile work --idle",
                 ),
             ),
             "task status": HelpMeta(

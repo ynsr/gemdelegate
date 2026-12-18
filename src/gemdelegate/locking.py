@@ -24,6 +24,7 @@ class BrowserMetadata(pydantic.BaseModel):
     timezone: str
     headed: bool = True
     launch_flags_hash: str = ""
+    last_used_at: float | None = None
 
 
 class SlotLease:
@@ -203,3 +204,13 @@ def write_browser_metadata(profile_dir: Path, meta: BrowserMetadata) -> None:
 def clear_browser_metadata(profile_dir: Path) -> None:
     with contextlib.suppress(OSError):
         _browser_meta_path(profile_dir).unlink()
+
+
+def touch_browser_last_used(profile_dir: Path, *, now: float | None = None) -> None:
+    """Update last_used_at in .browser.json when a running managed browser becomes idle."""
+    meta = read_browser_metadata(profile_dir)
+    if meta is None:
+        return
+    ts = time.time() if now is None else now
+    with contextlib.suppress(OSError):
+        write_browser_metadata(profile_dir, meta.model_copy(update={"last_used_at": ts}))

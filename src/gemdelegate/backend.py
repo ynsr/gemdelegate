@@ -1159,6 +1159,9 @@ class PlaywrightBackend(GeminiBackend):
                 if page is not None and not reuse_tab:
                     with contextlib.suppress(Exception):
                         await page.close()
+                elif page is not None and reuse_tab and not headed:
+                    with contextlib.suppress(Exception):
+                        await page.goto("about:blank", wait_until="domcontentloaded", timeout=3000)
                 with contextlib.suppress(Exception):
                     await browser.close()
 
@@ -1207,6 +1210,9 @@ class PlaywrightBackend(GeminiBackend):
                 if page is not None and not reuse_tab:
                     with contextlib.suppress(Exception):
                         await page.close()
+                elif page is not None and reuse_tab and not headed:
+                    with contextlib.suppress(Exception):
+                        await page.goto("about:blank", wait_until="domcontentloaded", timeout=3000)
                 with contextlib.suppress(Exception):
                     await browser.close()
                 if not keep_alive or not authenticated:
