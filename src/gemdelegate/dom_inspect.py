@@ -605,6 +605,50 @@ def _redact_diagnostic_url(raw_url: str) -> str:
     return _sanitize_url(raw_url, keep_path=True)
 
 
+def _read_stderr_tail(profile_dir: Path | None, *, max_lines: int = 10, max_bytes: int = 16384) -> list[str]:
+    if profile_dir is None:
+        return []
+    stderr_log = profile_dir / "browser-stderr.log"
+    try:
+        with stderr_log.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            truncated = size > max_bytes
+            fh.seek(max(0, size - max_bytes))
+            chunk = fh.read().decode("utf-8", errors="replace")
+    except OSError:
+        return []
+    lines = chunk.splitlines()
+    if truncated and len(lines) > 1:
+        lines = lines[1:]
+    raw_lines = [ln.strip() for ln in lines if ln.strip()]
+    return [_redact_diagnostic_text(ln, max_len=160) for ln in raw_lines[-max_lines:]]
+
+
+def _sanitize_extra_value(val: Any, *, max_len: int = 160, depth: int = 0) -> tuple[bool, Any]:
+    if isinstance(val, str):
+        return True, _redact_diagnostic_text(val, max_len=max_len)
+    if isinstance(val, (bool, int, float)) or val is None:
+        return True, val
+    if depth >= 2:
+        return False, None
+    if isinstance(val, dict):
+        cleaned_dict: dict[str, Any] = {}
+        for k, v in val.items():
+            ok, cv = _sanitize_extra_value(v, max_len=120, depth=depth + 1)
+            if ok:
+                cleaned_dict[str(k)] = cv
+        return True, cleaned_dict
+    if isinstance(val, (list, tuple)):
+        cleaned_list: list[Any] = []
+        for item in val[:20]:
+            ok, cv = _sanitize_extra_value(item, max_len=120, depth=depth + 1)
+            if ok:
+                cleaned_list.append(cv)
+        return True, cleaned_list
+    return False, None
+
+
 async def write_failure_diagnostic(
     page: Any,
     *,
@@ -612,8 +656,12 @@ async def write_failure_diagnostic(
     error_message: str,
     directory: Path | None = None,
     keep_last: int = 10,
+    probe_selectors: dict[str, tuple[str, ...]] | None = None,
+    extra: dict[str, Any] | None = None,
+    profile_dir: Path | None = None,
+    capture_screenshot: bool = True,
 ) -> Path | None:
-    """Write a compact, PII-free, ring-buffered JSON failure snapshot; never raises."""
+    """Write a compact, PII-free, ring-buffered JSON failure snapshot (and optional unredacted PNG); never raises."""
     try:
         target_dir = directory or (state_dir() / "diagnostics")
         _ensure_private_dir(target_dir)
@@ -630,6 +678,9 @@ async def write_failure_diagnostic(
                             .filter((v, i, a) => a.indexOf(v) === i)
                             .slice(0, 60);
                         const ia = document.querySelector('input-area-v2 .input-area');
+                        const signIn = document.querySelector(
+                            'a[href*="ServiceLogin"], a[aria-label*="Sign in"], button[aria-label*="Sign in"]'
+                        );
                         const buttons = [...document.querySelectorAll('button')]
                             .filter(b => b.offsetParent !== null)
                             .map(b => ({
@@ -640,6 +691,15 @@ async def write_failure_diagnostic(
                             .filter(b => b.data_test_id || b.aria_label || b.text)
                             .slice(0, 30);
                         return {
+                            title: document.title || '',
+                            viewport: {
+                                inner_width: window.innerWidth || 0,
+                                inner_height: window.innerHeight || 0,
+                                outer_width: window.outerWidth || 0,
+                                outer_height: window.outerHeight || 0,
+                                dpr: window.devicePixelRatio || 1,
+                            },
+                            sign_in_link_visible: !!(signIn && signIn.offsetParent !== null),
                             custom_tags: customTags,
                             input_area_class: ia ? String(ia.className || '') : '',
                             visible_buttons: buttons,
@@ -661,29 +721,73 @@ async def write_failure_diagnostic(
                         "text": _redact_diagnostic_text(str(btn.get("text") or ""), max_len=40),
                     }
                 )
-        payload = {
+        selector_probes: dict[str, list[dict[str, Any]]] = {}
+        if probe_selectors and hasattr(page, "locator"):
+            for group, sels in probe_selectors.items():
+                group_results: list[dict[str, Any]] = []
+                for sel in sels:
+                    count = 0
+                    visible = False
+                    with contextlib.suppress(Exception):
+                        loc = page.locator(sel)
+                        if hasattr(loc, "count"):
+                            count = int(await loc.count())
+                        if count > 0 and hasattr(loc, "first") and hasattr(loc.first, "is_visible"):
+                            visible = bool(await loc.first.is_visible())
+                    group_results.append({"selector": sel, "count": count, "visible": visible})
+                selector_probes[group] = group_results
+        stamp = datetime.datetime.now(datetime.UTC).strftime("%Y%m%dT%H%M%S%fZ")
+        screenshot_path_str = ""
+        if capture_screenshot and hasattr(page, "screenshot"):
+            png_path = target_dir / f"diag-{stamp}.png"
+            with contextlib.suppress(Exception):
+                png_bytes = await page.screenshot(full_page=False, timeout=5000)
+                if isinstance(png_bytes, (bytes, bytearray)) and png_bytes:
+                    png_fd = os.open(png_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                    with os.fdopen(png_fd, "wb") as png_fh:
+                        png_fh.write(png_bytes)
+                    screenshot_path_str = str(png_path)
+        payload: dict[str, Any] = {
             "timestamp": datetime.datetime.now(datetime.UTC).isoformat(),
             "error_code": error_code,
             "error_message": _redact_diagnostic_text(error_message, max_len=300),
             "url": _redact_diagnostic_url(str(getattr(page, "url", "") or "")),
+            "title": _redact_diagnostic_text(str(dom_snapshot.get("title") or ""), max_len=120),
             "visibility_state": vis_state,
             "raf_active": raf_active,
+            "viewport": dom_snapshot.get("viewport") if isinstance(dom_snapshot.get("viewport"), dict) else {},
+            "sign_in_link_visible": bool(dom_snapshot.get("sign_in_link_visible", False)),
             "input_area_class": str(dom_snapshot.get("input_area_class") or "")[:160],
             "custom_tags": [str(t)[:60] for t in (dom_snapshot.get("custom_tags") or [])[:60]]
             if isinstance(dom_snapshot.get("custom_tags"), list)
             else [],
             "visible_buttons": sanitized_buttons,
         }
-        stamp = datetime.datetime.now(datetime.UTC).strftime("%Y%m%dT%H%M%S%fZ")
+        if selector_probes:
+            payload["selector_probes"] = selector_probes
+        stderr_tail = _read_stderr_tail(profile_dir)
+        if stderr_tail:
+            payload["browser_stderr_tail"] = stderr_tail
+        if screenshot_path_str:
+            payload["screenshot_path"] = screenshot_path_str
+        if extra:
+            sanitized_extra: dict[str, Any] = {}
+            for key, val in extra.items():
+                ok, cleaned_val = _sanitize_extra_value(val, max_len=160, depth=0)
+                if ok:
+                    sanitized_extra[key] = cleaned_val
+            if sanitized_extra:
+                payload["context"] = sanitized_extra
         path = target_dir / f"diag-{stamp}.json"
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, indent=2)
         if keep_last > 0:
-            existing = sorted(target_dir.glob("diag-*.json"))
-            for stale in existing[:-keep_last]:
-                with contextlib.suppress(OSError):
-                    stale.unlink()
+            for pattern in ("diag-*.json", "diag-*.png"):
+                existing = sorted(target_dir.glob(pattern))
+                for stale in existing[:-keep_last]:
+                    with contextlib.suppress(OSError):
+                        stale.unlink()
     except Exception:
         return None
     print(f"failure diagnostic written: {path}", file=sys.stderr)

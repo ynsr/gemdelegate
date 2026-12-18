@@ -597,3 +597,102 @@ def test_select_model_skips_dom_interaction_when_already_selected():
     assert page3.btn.clicked is True
     assert opt_neon3.clicked is True
     assert opt_hydro3.clicked is False
+
+
+def test_select_model_matches_mobile_picker_aria_label():
+    """Mobile/compact picker may concatenate inner_text ('GeminiNeon') while aria-label has 'currently Gemini Neon'."""
+    be = PlaywrightBackend()
+
+    class _MobilePickerBtn:
+        def __init__(self, state: dict[str, str]) -> None:
+            self._state = state
+            self.clicked = False
+
+        async def click(self, timeout: int = 0) -> None:
+            self.clicked = True
+
+        async def inner_text(self) -> str:
+            return self._state["inner_text"]
+
+        async def get_attribute(self, name: str) -> str | None:
+            if name == "aria-label":
+                return self._state["aria_label"]
+            return None
+
+    class _MobileOption:
+        def __init__(self, text: str, new_inner: str, new_aria: str, state: dict[str, str]) -> None:
+            self._text = text
+            self._new_inner = new_inner
+            self._new_aria = new_aria
+            self._state = state
+            self.clicked = False
+
+        async def is_visible(self) -> bool:
+            return True
+
+        async def inner_text(self) -> str:
+            return self._text
+
+        async def get_attribute(self, name: str) -> str | None:
+            return None
+
+        async def click(self, timeout: int = 0) -> None:
+            self.clicked = True
+            self._state["inner_text"] = self._new_inner
+            self._state["aria_label"] = self._new_aria
+
+    class _LocatorList:
+        def __init__(self, items: list[Any]) -> None:
+            self._items = items
+
+        async def count(self) -> int:
+            return len(self._items)
+
+        def nth(self, idx: int) -> Any:
+            return self._items[idx]
+
+    class _MobilePage:
+        def __init__(self, state: dict[str, str], options: list[_MobileOption]) -> None:
+            self.btn = _MobilePickerBtn(state)
+            self._options = options
+
+        def locator(self, sel: str) -> Any:
+            if sel == be.selectors.model_option[0]:
+                return _LocatorList(self._options)
+            return _LocatorList([])
+
+    async def _fake_first_visible(page: Any, selectors: Any, timeout_ms: int = 3000) -> Any:
+        if selectors == be.selectors.model_picker_button:
+            return page.btn
+        return page._options[0] if page._options else None
+
+    async def _fake_pace(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    be._first_visible = _fake_first_visible  # type: ignore[method-assign]
+    be._pace_after_action = _fake_pace  # type: ignore[method-assign]
+
+    # Already selected in mobile layout -> fast path via aria-label without clicking
+    state_already = {
+        "inner_text": "GeminiNeon",
+        "aria_label": "Open mode picker, currently Gemini Neon",
+    }
+    page_already = _MobilePage(state_already, [])
+    asyncio.run(be._select_model(page_already, "Neon", verify_timeout_s=0.1, verify_poll_s=0.005))
+    assert page_already.btn.clicked is False
+
+    # Switching to Neon in mobile layout -> post-click verification succeeds via aria-label
+    state_switch = {
+        "inner_text": "GeminiHydrogen",
+        "aria_label": "Open mode picker, currently Gemini Hydrogen",
+    }
+    opt_neon = _MobileOption(
+        "Deeper analysis\n4 Neon",
+        "GeminiNeon",
+        "Open mode picker, currently Gemini Neon",
+        state_switch,
+    )
+    page_switch = _MobilePage(state_switch, [opt_neon])
+    asyncio.run(be._select_model(page_switch, "Neon", verify_timeout_s=0.1, verify_poll_s=0.005))
+    assert page_switch.btn.clicked is True
+    assert opt_neon.clicked is True

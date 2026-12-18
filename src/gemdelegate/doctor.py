@@ -14,6 +14,7 @@ import httpx
 from .backend import GeminiBackend, PlaywrightBackend
 from .browser_cdp import (
     check_brave_fingerprinting_note,
+    has_missing_keyring_env,
     has_stale_launch_flags,
     resolve_browser_binary,
 )
@@ -143,6 +144,23 @@ def _check_profile_permissions(cfg: Config) -> dict[str, Any]:
             hint="run `chmod 700 <profile_dir>` on affected profile directories",
         )
     return _make_check("profile_perms", "pass", f"{checked} existing profile dir(s) verified 0o700")
+
+
+def _check_keyring_env(cfg: Config) -> dict[str, Any]:
+    affected = [
+        name
+        for name, prof in cfg.profiles.items()
+        if prof.enabled and has_missing_keyring_env(prof.password_store)
+    ]
+    if affected:
+        joined = ", ".join(affected)
+        return _make_check(
+            "keyring_env",
+            "warn",
+            f"profile(s) use password_store='auto' without DBUS_SESSION_BUS_ADDRESS: {joined}",
+            hint="run from a desktop session, set DBUS_SESSION_BUS_ADDRESS, or set password_store = 'basic'",
+        )
+    return _make_check("keyring_env", "pass", "keyring environment ok")
 
 
 def _check_mcp_registration(mcp_config_path: Path | None = None) -> dict[str, Any]:
@@ -278,6 +296,7 @@ def run_doctor(
             _make_check("config", "pass", f"{len(cfg.profiles)} profile(s) configured"),
             _check_profile_permissions(cfg),
             _check_browser_flags(cfg),
+            _check_keyring_env(cfg),
         ]
     )
 

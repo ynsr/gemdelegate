@@ -2272,6 +2272,40 @@ def test_wayland_x11_fallback_args_and_stale_flag_detection(monkeypatch) -> None
     )
 
 
+def test_headless_window_size_args_and_stale_flag_detection() -> None:
+    from gemdelegate.browser_cdp import compute_launch_flags_hash, has_stale_launch_flags
+    from gemdelegate.locking import BrowserMetadata
+
+    headless_args = build_chromium_args("socks5://localhost:20170", remote_debugging_port=0, headed=False)
+    assert "--window-size=1440,900" in headless_args
+
+    headed_args = build_chromium_args("socks5://localhost:20170", remote_debugging_port=0, headed=True)
+    assert "--window-size=1440,900" not in headed_args
+
+    override_args = build_chromium_args(
+        "socks5://localhost:20170",
+        extra_args=["--window-size=1280,800"],
+        remote_debugging_port=0,
+        headed=False,
+    )
+    assert "--window-size=1440,900" not in override_args
+    assert "--window-size=1280,800" in override_args
+
+    headless_hash = compute_launch_flags_hash(headed=False)
+    override_hash = compute_launch_flags_hash(extra_args=["--window-size=1280,800"], headed=False)
+    assert headless_hash != override_hash
+
+    stale_meta = BrowserMetadata(
+        pid=1234,
+        ws_url="ws://127.0.0.1:9222/devtools/browser/1",
+        proxy_url="socks5://localhost:20170",
+        timezone="UTC",
+        headed=False,
+        launch_flags_hash="",
+    )
+    assert has_stale_launch_flags(stale_meta) is True
+
+
 def test_select_model_missing_picker_includes_ui_diagnostics(monkeypatch, tmp_path: Path) -> None:
     import json
 
@@ -2494,3 +2528,229 @@ def test_diagnostic_redaction_and_raf_timeout_guard() -> None:
             return True
 
     assert asyncio.run(probe_raf_active(_HungPage(), timeout_ms=50)) is None
+
+
+def test_ensure_cdp_browser_auto_restarts_idle_stale_and_warns_keyring(
+    monkeypatch, tmp_path: Path, capsys
+) -> None:
+    from gemdelegate.browser_cdp import ensure_cdp_browser, has_missing_keyring_env
+    from gemdelegate.locking import BrowserMetadata, ensure_profile_dir, write_browser_metadata
+
+    monkeypatch.setattr("gemdelegate.browser_cdp.sys.platform", "linux")
+    monkeypatch.delenv("DBUS_SESSION_BUS_ADDRESS", raising=False)
+    assert has_missing_keyring_env("auto") is True
+    assert has_missing_keyring_env("basic") is False
+    assert has_missing_keyring_env("auto", env={"DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus"}) is False
+
+    pdir = tmp_path / "stale_idle"
+    ensure_profile_dir(pdir)
+    stale_pid = 999999
+    write_browser_metadata(
+        pdir,
+        BrowserMetadata(
+            pid=stale_pid,
+            ws_url="ws://127.0.0.1:9222/devtools/browser/1",
+            proxy_url="socks5://127.0.0.1:1080",
+            timezone="UTC",
+            headed=False,
+            launch_flags_hash="",
+        ),
+    )
+    stopped: list[int] = []
+    spawned: list[bool] = []
+
+    def _fake_spawn(*_args: Any, **_kwargs: Any) -> BrowserMetadata:
+        spawned.append(True)
+        return BrowserMetadata(
+            pid=888888,
+            ws_url="ws://127.0.0.1:9223/devtools/browser/2",
+            proxy_url="socks5://127.0.0.1:1080",
+            timezone="UTC",
+            headed=False,
+            launch_flags_hash="fresh",
+        )
+
+    monkeypatch.setattr("gemdelegate.locking.is_pid_alive", lambda _pid: True)
+    monkeypatch.setattr("gemdelegate.browser_cdp.is_cdp_endpoint_alive", lambda _ws: True)
+    monkeypatch.setattr("gemdelegate.browser_cdp.active_slot_count", lambda _p, _m: 1)
+    monkeypatch.setattr("gemdelegate.browser_cdp.stop_browser_process", lambda pid: stopped.append(pid))
+    monkeypatch.setattr("gemdelegate.browser_cdp.spawn_cdp_browser", _fake_spawn)
+
+    meta = ensure_cdp_browser(
+        pdir,
+        proxy_url="socks5://127.0.0.1:1080",
+        timezone="UTC",
+        headed=False,
+        browser_binary="/usr/bin/chrome",
+        extra_args=[],
+        password_store="auto",
+        profile_name="work",
+    )
+    assert meta.pid == 888888
+    assert stopped == [stale_pid]
+    assert spawned == [True]
+    err = capsys.readouterr().err
+    assert "restarting idle managed Chrome" in err
+    assert "DBUS_SESSION_BUS_ADDRESS" in err
+
+    # Non-slot-holding caller (expected_self_slots=0, e.g. `gmd doctor`) must NOT kill an active task's browser
+    write_browser_metadata(
+        pdir,
+        BrowserMetadata(
+            pid=stale_pid,
+            ws_url="ws://127.0.0.1:9222/devtools/browser/1",
+            proxy_url="socks5://127.0.0.1:1080",
+            timezone="UTC",
+            headed=False,
+            launch_flags_hash="",
+        ),
+    )
+    stopped.clear()
+    spawned.clear()
+    meta_busy = ensure_cdp_browser(
+        pdir,
+        proxy_url="socks5://127.0.0.1:1080",
+        timezone="UTC",
+        headed=False,
+        browser_binary="/usr/bin/chrome",
+        extra_args=[],
+        password_store="auto",
+        profile_name="work",
+        expected_self_slots=0,
+    )
+    assert meta_busy.pid == stale_pid
+    assert stopped == []
+    assert spawned == []
+
+
+def test_ensure_headless_desktop_viewport() -> None:
+    from gemdelegate.backend import PlaywrightBackend
+
+    be = PlaywrightBackend()
+
+    class _FakePage:
+        def __init__(self, viewport_size: dict[str, int] | None, inner_width: int = 800) -> None:
+            self.url = "about:blank"
+            self.viewport_size = viewport_size
+            self._inner_width = inner_width
+            self.set_calls: list[dict[str, int]] = []
+
+        async def evaluate(self, _script: str) -> int:
+            return self._inner_width
+
+        async def set_viewport_size(self, size: dict[str, int]) -> None:
+            self.set_calls.append(size)
+            self.viewport_size = size
+
+    narrow = _FakePage({"width": 800, "height": 600})
+    asyncio.run(be._ensure_headless_desktop_viewport(narrow, headed=False))
+    assert narrow.set_calls == [{"width": 1440, "height": 900}]
+
+    headed_narrow = _FakePage({"width": 800, "height": 600})
+    asyncio.run(be._ensure_headless_desktop_viewport(headed_narrow, headed=True))
+    assert headed_narrow.set_calls == []
+
+    # CDP-connected pages have viewport_size=None; respect custom --window-size when innerWidth >= 1024
+    cdp_wide = _FakePage(None, inner_width=1280)
+    asyncio.run(be._ensure_headless_desktop_viewport(cdp_wide, headed=False))
+    assert cdp_wide.set_calls == []
+
+    cdp_narrow = _FakePage(None, inner_width=800)
+    asyncio.run(be._ensure_headless_desktop_viewport(cdp_narrow, headed=False))
+    assert cdp_narrow.set_calls == [{"width": 1440, "height": 900}]
+
+
+def test_write_failure_diagnostic_enriches_viewport_probes_stderr_and_screenshot(tmp_path: Path) -> None:
+    import json
+
+    from gemdelegate.dom_inspect import write_failure_diagnostic
+
+    pdir = tmp_path / "profile"
+    pdir.mkdir()
+    (pdir / "browser-stderr.log").write_text(
+        "line 1\nERROR: cookie decrypt failed for user@example.com\n", encoding="utf-8"
+    )
+
+    class _FakeLoc:
+        def __init__(self, cnt: int, vis: bool) -> None:
+            self._cnt = cnt
+            self._vis = vis
+            self.first = self
+
+        async def count(self) -> int:
+            return self._cnt
+
+        async def is_visible(self) -> bool:
+            return self._vis
+
+    class _RichPage:
+        url = "https://gemini.google.com/app?secret=1"
+
+        async def evaluate(self, script: str) -> Any:
+            if "visibilityState" in script:
+                return "visible"
+            if "requestAnimationFrame" in script:
+                return True
+            return {
+                "title": "Google Gemini",
+                "viewport": {
+                    "inner_width": 800,
+                    "inner_height": 600,
+                    "outer_width": 800,
+                    "outer_height": 600,
+                    "dpr": 1,
+                },
+                "sign_in_link_visible": True,
+                "custom_tags": ["INPUT-AREA-V2"],
+                "input_area_class": "input-area is-mobile",
+                "visible_buttons": [],
+            }
+
+        def locator(self, sel: str) -> _FakeLoc:
+            return _FakeLoc(1, True) if "mode" in sel else _FakeLoc(0, False)
+
+        async def screenshot(self, *, full_page: bool = False, timeout: int = 5000) -> bytes:
+            return b"\x89PNG\r\n\x1a\n"
+
+    diag_dir = tmp_path / "diag"
+    out = asyncio.run(
+        write_failure_diagnostic(
+            _RichPage(),
+            error_code="ACCOUNT_MISMATCH",
+            error_message="could not detect signed-in account",
+            directory=diag_dir,
+            profile_dir=pdir,
+            probe_selectors={"picker": ("button[data-test-id='none']", "button[aria-label*='mode']")},
+            extra={
+                "headed": False,
+                "stale_flags": True,
+                "last_seen_picker": {
+                    "inner_text": "GeminiNeon",
+                    "aria_label": "Open mode picker, currently Gemini Neon",
+                    "bad_obj": object(),
+                    "nested_pii": ["secret@example.com"],
+                },
+            },
+        )
+    )
+    assert out is not None and out.exists()
+    data = json.loads(out.read_text(encoding="utf-8"))
+    assert data["viewport"]["inner_width"] == 800
+    assert data["sign_in_link_visible"] is True
+    assert data["selector_probes"]["picker"][0] == {
+        "selector": "button[data-test-id='none']",
+        "count": 0,
+        "visible": False,
+    }
+    assert data["selector_probes"]["picker"][1] == {
+        "selector": "button[aria-label*='mode']",
+        "count": 1,
+        "visible": True,
+    }
+    assert len(data["browser_stderr_tail"]) == 2
+    assert all("user@example.com" not in ln for ln in data["browser_stderr_tail"])
+    assert data["screenshot_path"].endswith(".png") and Path(data["screenshot_path"]).exists()
+    assert data["context"]["headed"] is False
+    assert data["context"]["last_seen_picker"]["inner_text"] == "GeminiNeon"
+    assert "bad_obj" not in data["context"]["last_seen_picker"]
+    assert data["context"]["last_seen_picker"]["nested_pii"] == ["[email]"]

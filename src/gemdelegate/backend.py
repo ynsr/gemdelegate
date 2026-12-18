@@ -19,7 +19,13 @@ from .approvals import ApprovalTracker, handle_approval_card
 from .browser_cdp import BASE_LAUNCH_ARGS as BASE_LAUNCH_ARGS
 from .browser_cdp import build_chromium_args as build_chromium_args
 from .browser_cdp import close_profile_browser as _close_profile_browser
-from .browser_cdp import ensure_cdp_browser, launch_standalone_login, resolve_browser_binary, shutdown_idle_browser
+from .browser_cdp import (
+    ensure_cdp_browser,
+    has_stale_launch_flags,
+    launch_standalone_login,
+    resolve_browser_binary,
+    shutdown_idle_browser,
+)
 from .browser_cdp import patch_webrtc_preferences as patch_webrtc_preferences
 from .config import SelectorsConfig, TypingMode, UiMode
 from .dom_extract import (
@@ -280,6 +286,7 @@ class PlaywrightBackend(GeminiBackend):
         self.submit_delay_max_s = max(self.submit_delay_min_s, float(submit_delay_max_s))
         self._uniform_fn = uniform_fn
         self._sleep_fn = sleep_fn
+        self._last_seen_picker: dict[str, str] | None = None
 
     async def _pre_submit_delay(self) -> None:
         if self.submit_delay_max_s > 0.0:
@@ -403,8 +410,27 @@ class PlaywrightBackend(GeminiBackend):
                     return True
         return False
 
+    @staticmethod
+    async def _ensure_headless_desktop_viewport(page: Any, *, headed: bool) -> None:
+        if not headed and hasattr(page, "set_viewport_size"):
+            with contextlib.suppress(Exception):
+                cur_vp = page.viewport_size if hasattr(page, "viewport_size") else None
+                if isinstance(cur_vp, dict):
+                    cur_width = int(cur_vp.get("width", 0))
+                elif hasattr(page, "evaluate"):
+                    cur_width = int(await page.evaluate("() => window.innerWidth || 0") or 0)
+                else:
+                    cur_width = 0
+                if cur_width < 1024:
+                    await page.set_viewport_size({"width": 1440, "height": 900})
+
     async def _acquire_page(
-        self, browser: Any, timezone: str, *, webrtc_js_patch: bool = False, reuse_tab: bool = True
+        self,
+        browser: Any,
+        timezone: str,
+        *,
+        webrtc_js_patch: bool = False,
+        reuse_tab: bool = True,
     ) -> tuple[Any, bool]:
         ctx = browser.contexts[0] if browser.contexts else await browser.new_context()
         page: Any = None
@@ -588,7 +614,7 @@ class PlaywrightBackend(GeminiBackend):
                 )
         return False
 
-    async def _read_picker_label(self, btn: Any) -> str:
+    async def _read_picker_labels(self, btn: Any) -> list[str]:
         inner_text = ""
         aria_label = ""
         with contextlib.suppress(Exception):
@@ -596,11 +622,25 @@ class PlaywrightBackend(GeminiBackend):
         if hasattr(btn, "get_attribute"):
             with contextlib.suppress(Exception):
                 aria_label = await btn.get_attribute("aria-label") or ""
-        return extract_picker_model_label(inner_text, aria_label)
+        primary = extract_picker_model_label(inner_text, aria_label)
+        aria_norm = " ".join(aria_label.split())
+        if primary or aria_norm:
+            self._last_seen_picker = {"inner_text": primary, "aria_label": aria_norm}
+        labels: list[str] = []
+        if primary:
+            labels.append(primary)
+        if aria_norm and aria_norm not in labels:
+            labels.append(aria_norm)
+        return labels
+
+    async def _read_picker_label(self, btn: Any) -> str:
+        labels = await self._read_picker_labels(btn)
+        return labels[0] if labels else ""
 
     async def _select_model(
         self, page: Any, model: str, *, verify_timeout_s: float = 2.0, verify_poll_s: float = 0.05
     ) -> None:
+        self._last_seen_picker = None
         candidates = parse_model_candidates(model)
         if not candidates:
             return
@@ -620,32 +660,42 @@ class PlaywrightBackend(GeminiBackend):
         btn = await self._first_visible(page, self.selectors.model_picker_button, timeout_ms=5000)
         if btn is None:
             raise await _missing_picker_error(picker_started)
-        current_label = await self._read_picker_label(btn)
-        if current_label and match_model_candidate([candidates[0]], [(current_label, True)]) is not None:
+        current_labels = await self._read_picker_labels(btn)
+        if any(match_model_candidate([candidates[0]], [(lbl, True)]) is not None for lbl in current_labels):
             return
         excluded_labels: set[str] = set()
 
-        async def _poll_model_verified(target_short: str, target_full: str) -> tuple[bool, bool, str]:
-            deadline, cur_label = time.monotonic() + max(verify_timeout_s, 0.0), ""
+        async def _poll_model_verified(
+            target_short: str, target_full: str, target_candidate: str = ""
+        ) -> tuple[bool, bool, str]:
+            deadline, last_label = time.monotonic() + max(verify_timeout_s, 0.0), ""
+            min_probe_ms = max(50, len(self.selectors.model_picker_button) * 60)
             while True:
                 if await self._handle_known_or_unknown_dialogs(page):
                     excluded_labels.add(target_full)
-                    return False, True, cur_label
-                rem_ms = max(50, min(500, int((deadline - time.monotonic()) * 1000)))
+                    return False, True, last_label
+                rem_ms = max(min_probe_ms, min(500, int((deadline - time.monotonic()) * 1000)))
                 verified = await self._first_visible(
                     page, self.selectors.model_picker_button, timeout_ms=rem_ms
                 )
-                cur_label = await self._read_picker_label(verified) if verified is not None else ""
-                if cur_label and (
-                    match_model_candidate([target_short], [(cur_label, True)]) is not None
-                    or (
-                        target_full != target_short
-                        and match_model_candidate([cur_label], [(target_full, True)]) is not None
-                    )
-                ):
-                    return True, False, cur_label
+                cur_labels = await self._read_picker_labels(verified) if verified is not None else []
+                if cur_labels:
+                    last_label = cur_labels[0]
+                for lbl in cur_labels:
+                    if (
+                        match_model_candidate([target_short], [(lbl, True)]) is not None
+                        or (
+                            target_full != target_short
+                            and match_model_candidate([lbl], [(target_full, True)]) is not None
+                        )
+                        or (
+                            target_candidate
+                            and match_model_candidate([target_candidate], [(lbl, True)]) is not None
+                        )
+                    ):
+                        return True, False, lbl
                 if time.monotonic() >= deadline:
-                    return False, False, cur_label
+                    return False, False, last_label
                 await asyncio.sleep(verify_poll_s)
 
         for attempt in range(len(candidates)):
@@ -691,15 +741,23 @@ class PlaywrightBackend(GeminiBackend):
                     "pass a valid --model/--web-model or omit to use Gemini's default",
                 )
             chosen_item, chosen_short, chosen_full, _ = collected[matched_idx]
+            matched_cand = next(
+                (c for c in candidates if match_model_candidate([c], [(chosen_full, True)]) is not None),
+                "",
+            )
             await self._click_and_pace(chosen_item)
-            verified_ok, upgraded_gated, label = await _poll_model_verified(chosen_short, chosen_full)
+            verified_ok, upgraded_gated, label = await _poll_model_verified(
+                chosen_short, chosen_full, matched_cand
+            )
             if verified_ok:
                 return
             if upgraded_gated:
                 continue
             if await try_js_click_if_actionable(chosen_item, timeout_ms=3000):
                 await self._pace_after_click()
-                verified_ok, upgraded_gated, label = await _poll_model_verified(chosen_short, chosen_full)
+                verified_ok, upgraded_gated, label = await _poll_model_verified(
+                    chosen_short, chosen_full, matched_cand
+                )
                 if verified_ok:
                     return
                 if upgraded_gated:
@@ -736,6 +794,7 @@ class PlaywrightBackend(GeminiBackend):
     ) -> AskResponse:
         from playwright.async_api import async_playwright
 
+        self._last_seen_picker = None
         page = None
         http_statuses: list[tuple[str, int]] = []
         async with async_playwright() as p:
@@ -753,6 +812,7 @@ class PlaywrightBackend(GeminiBackend):
                 page, _ = await self._acquire_page(
                     browser, timezone, webrtc_js_patch=webrtc_js_patch, reuse_tab=reuse_tab
                 )
+                await self._ensure_headless_desktop_viewport(page, headed=headed)
                 if hasattr(page, "on"):
                     def _on_response(resp: Any) -> None:
                         status = getattr(resp, "status", 0)
@@ -1070,8 +1130,25 @@ class PlaywrightBackend(GeminiBackend):
                     "RESPONSE_TIMEOUT", f"Gemini response timed out after {timeout_s}s", "increase --timeout"
                 )
             except GemdelegateError as exc:
-                if exc.code in {"UI_SELECTOR_FAILED", "GATE_MISMATCH"} and page is not None:
-                    await write_failure_diagnostic(page, error_code=exc.code, error_message=exc.message)
+                if exc.code in {"UI_SELECTOR_FAILED", "GATE_MISMATCH", "ACCOUNT_MISMATCH"} and page is not None:
+                    await write_failure_diagnostic(
+                        page,
+                        error_code=exc.code,
+                        error_message=exc.message,
+                        profile_dir=profile_dir,
+                        probe_selectors={
+                            "composer": self.selectors.composer,
+                            "model_picker_button": self.selectors.model_picker_button,
+                            "task_mode_button": self.selectors.task_mode_button,
+                        },
+                        extra={
+                            "headed": headed,
+                            "stale_flags": has_stale_launch_flags(
+                                meta, extra_args=extra_args, password_store=password_store
+                            ),
+                            "last_seen_picker": getattr(self, "_last_seen_picker", None),
+                        },
+                    )
                     if dump_dom_dir is not None:
                         await dump_page_dom(page, dump_dom_dir)
                 raise
@@ -1102,7 +1179,7 @@ class PlaywrightBackend(GeminiBackend):
                 profile_dir, proxy_url=proxy_url, timezone=timezone, headed=headed,
                 browser_binary=exe, extra_args=extra_args,
                 max_concurrency=max_concurrency, password_store=password_store,
-                profile_name=profile_name,
+                profile_name=profile_name, expected_self_slots=0,
             )
             browser = await p.chromium.connect_over_cdp(meta.ws_url)
             reuse_tab = keep_alive and max_concurrency <= 1
@@ -1111,6 +1188,7 @@ class PlaywrightBackend(GeminiBackend):
                 page, _ = await self._acquire_page(
                     browser, timezone, webrtc_js_patch=webrtc_js_patch, reuse_tab=reuse_tab
                 )
+                await self._ensure_headless_desktop_viewport(page, headed=headed)
                 await page.goto(
                     GEMINI_APP_URL,
                     wait_until="domcontentloaded",
