@@ -8,18 +8,18 @@ These values live in `config.toml` (some can also be overridden per invocation v
 
 | Setting / CLI Flag | Default | Source | Plain-Language Description |
 | :--- | :--- | :--- | :--- |
-| `[limits].timeout_s` / `gmd ask --timeout` | `900s` (15m) | `config.py:130`, `cli.py:181`, `backend.py:1063` | Sliding inactivity watchdog while waiting for Gemini to finish a task. Resets whenever new response text, DOM activity, an approval card, or an MCP progress report arrives. |
-| `[limits].page_load_timeout_s` | `120s` (2m) | `config.py:131`, `backend.py:945`, `inspect_runner.py:129` | Maximum time allowed for `gemini.google.com` page navigation (`page.goto`) and the overall pre-submit warm-up reload budget. Also bounds derived composer and identity hydration waits. |
-| `[limits].max_task_duration_s` | `0s` (disabled) | `config.py:132`, `backend.py:1062` | Optional hard wall-clock ceiling for a single `ask` turn, regardless of ongoing activity. `0` disables the hard cap. |
+| `[limits].timeout_s` / `gmd ask --timeout` | `900s` (15m) | `config.py:130`, `cli.py:181`, `backend.py:1067` | Sliding inactivity watchdog while waiting for Gemini to finish a task. Resets whenever new response text, DOM activity, an approval card, or an MCP progress report arrives. |
+| `[limits].page_load_timeout_s` | `120s` (2m) | `config.py:131`, `backend.py:934`, `inspect_runner.py:129` | Maximum time allowed for `gemini.google.com` page navigation (`page.goto`) and the overall pre-submit warm-up reload budget. Also bounds derived composer and identity hydration waits. |
+| `[limits].max_task_duration_s` | `0s` (disabled) | `config.py:132`, `backend.py:1066` | Optional hard wall-clock ceiling for a single `ask` turn, regardless of ongoing activity. `0` disables the hard cap. |
 | `[limits].lock_wait_s` | `180s` (3m) | `config.py:133`, `pool.py:61`, `locking.py:81` | Maximum time `gmd ask` waits to acquire a concurrency slot on a busy profile before failing with `PROFILE_BUSY`. |
-| `[limits].poll_interval_ms` | `150ms` | `config.py:134`, `backend.py:1140`, `approvals.py:279` | How often the response loop checks the DOM for new output, approval cards, and MCP completion reports. |
-| `[limits].settle_ms` | `2500ms` (2.5s) | `config.py:135`, `backend.py:1252` | In direct DOM mode (without MCP polling), how long the response text must remain unchanged after generation stops before being treated as final. |
+| `[limits].poll_interval_ms` | `150ms` | `config.py:134`, `backend.py:1144`, `approvals.py:279` | How often the response loop checks the DOM for new output, approval cards, and MCP completion reports. |
+| `[limits].settle_ms` | `2500ms` (2.5s) | `config.py:135`, `backend.py:1256` | In direct DOM mode (without MCP polling), how long the response text must remain unchanged after generation stops before being treated as final. |
 | `[limits].login_timeout_s` / `gmd login --timeout` | `600s` (10m) | `config.py:136`, `cli.py:345`, `browser_cdp.py:639` | Maximum time the standalone headed login browser stays open waiting for the user to finish signing in and close the window. |
-| `[limits].pace_after_click_s` | `2.0s` | `config.py:137`, `backend.py:350`, `dom_extract.py:620` | Fixed pause inserted after UI clicks (mode toggle, model picker, composer, send) to avoid rapid bot-like interaction bursts. |
-| `[limits].submit_delay_min_s` / `submit_delay_max_s` | `1.0s` – `2.0s` | `config.py:138-139`, `backend.py:332` | Pause window after inserting the prompt into the composer and before clicking Send. |
-| `[limits].type_delay_ms` | `45ms` | `config.py:141`, `backend.py:414` | Delay per keystroke when `typing_mode = "typed"` is explicitly enabled (unused in default `"insert"` / MCP mode). |
+| `[limits].pace_after_click_s` | `2.0s` | `config.py:137`, `backend.py:360`, `dom_extract.py:620` | Fixed pause inserted after UI clicks (mode toggle, model picker, composer, send) to avoid rapid bot-like interaction bursts. |
+| `[limits].submit_delay_min_s` / `submit_delay_max_s` | `1.0s` – `2.0s` | `config.py:138-139`, `backend.py:342` | Pause window after inserting the prompt into the composer and before clicking Send. |
+| `[limits].type_delay_ms` | `45ms` | `config.py:141`, `backend.py:425` | Delay per keystroke when `typing_mode = "typed"` is explicitly enabled (unused in default `"insert"` / MCP mode). |
 | `[mcp].task_ttl_s` / `gmd ask --task-ttl` | `900s` (15m) | `config.py:200`, `cli.py:184`, `runner.py:135`, `task_queue.py:169` | Sliding expiration window for a queued MCP task; defaults to `max(config, ceil(timeout_s) + 60)` and extends on every progress or DOM activity update. |
-| `[mcp].nudge_wait_s` | `30.0s` | `config.py:205`, `runner.py:239`, `backend.py:1244` | Extra time to wait for `gmd__report_task_done` after sending the follow-up nudge prompt when Gemini finishes replying without calling the report tool. |
+| `[mcp].nudge_wait_s` | `30.0s` | `config.py:205`, `runner.py:239`, `backend.py:1248` | Extra time to wait for `gmd__report_task_done` after sending the follow-up nudge prompt when Gemini finishes replying without calling the report tool. |
 | `[mcp].acceptance_timeout_s` / `gmd ask --acceptance-timeout` | `120.0s` (2m) | `config.py:206`, `cli.py:220`, `acceptance.py:64` | Maximum execution time for each host `--acceptance` verification command before it is killed with exit code `124`. |
 | `[approvals].click_delay_ms` | `2500ms` (2.5s) | `config.py:251`, `approvals.py:348` | Fixed pause before auto-clicking an allowlisted MCP approval card button ("Always allow" / "Allow once"). |
 | `[approvals].manual_timeout_s` | `120.0s` (2m) | `config.py:252`, `approvals.py:327` | Maximum time to wait for a human to manually approve or dismiss an MCP approval card when `approval_mode = "manual"`. |
@@ -41,15 +41,15 @@ These are internal bounds used for DOM hydration, resilient clicking, browser pr
 
 | Constant / Parameter | Value | Source | Plain-Language Description |
 | :--- | :--- | :--- | :--- |
-| `_wait_for_page_identity` timeout | `min(15.0s, max(5.0s, page_load_timeout_s / 4))` (default `15.0s`) | `backend.py:638, 946`, `inspect_runner.py:136` | How long to poll for the signed-in Google account email during cold Angular hydration before treating it as missing. Fails immediately on wrong/forbidden accounts or sign-in redirects. |
-| `_wait_for_page_identity` poll interval | `0.25s` | `backend.py:639` | Sleep interval between account-email DOM checks during cold hydration. |
-| `warmup_reloads` / `warmup_backoff_s` | `2` reloads / `1.0s` backoff | `backend.py:94, 317-318, 1023` | Number of automatic pre-submit page reloads (and pause before reloading) if cold hydration stalls or `page.goto` hits a transient network/TLS error. |
-| `composer_timeout_ms` | `min(30000ms, max(10000ms, page_load_timeout_s * 1000))` (default `30s`) | `backend.py:970` | Maximum wait for the prompt composer textbox to become visible after page navigation. |
-| `composer` post-mode re-locate | `5000ms` (5s) | `backend.py:997`, `backend.py:1208` | Wait time to re-acquire the composer after switching Task/Chat mode or before sending a nudge prompt. |
+| `_wait_for_page_identity` timeout | `min(15.0s, max(5.0s, page_load_timeout_s / 4))` (default `15.0s`) | `backend.py:627, 935`, `inspect_runner.py:136` | How long to poll for the signed-in Google account email during cold Angular hydration before treating it as missing. Fails immediately on wrong/forbidden accounts or sign-in redirects. |
+| `_wait_for_page_identity` poll interval | `0.25s` | `backend.py:628` | Sleep interval between account-email DOM checks during cold hydration. |
+| `warmup_reloads` / `warmup_backoff_s` | `2` reloads / `1.0s` backoff | `backend.py:95, 327-328, 1031` | Number of automatic pre-submit page reloads (and pause before reloading) if cold hydration stalls or `page.goto` hits a transient network/TLS error. |
+| `composer_timeout_ms` | `min(30000ms, max(10000ms, page_load_timeout_s * 1000))` (default `30s`) | `backend.py:973` | Maximum wait for the prompt composer textbox to become visible after page navigation. |
+| `composer` post-mode re-locate | `5000ms` (5s) | `backend.py:1005`, `backend.py:1212` | Wait time to re-acquire the composer after switching Task/Chat mode or before sending a nudge prompt. |
 | `inspect-dom` composer wait | `10000ms` (10s) | `inspect_runner.py:139` | Wait for the composer to appear before taking the read-only DOM snapshot in `gmd inspect-dom`. |
-| `probe_auth` sign-in / composer waits | `1500ms` / `5000ms` | `backend.py:1374-1376` | Timeouts used by `gmd status` (`probe_auth`) to check for a sign-in prompt or a visible composer. |
-| `_check_page_state` stop-indicator probes | `500ms` each | `backend.py:550, 555` | Quick visibility probes for CAPTCHA/verification and sign-in banners on page load and during polling. |
-| Headless tab park (`about:blank`) | `3000ms` (3s) | `backend.py:1333, 1384` | Navigation timeout when parking a reused headless tab to `about:blank` on exit to prevent background CPU usage. |
+| `probe_auth` sign-in / composer waits | `1500ms` / `5000ms` | `backend.py:1378-1380` | Timeouts used by `gmd status` (`probe_auth`) to check for a sign-in prompt or a visible composer. |
+| `_check_page_state` stop-indicator probes | `500ms` each | `backend.py:570, 575` | Quick visibility probes for CAPTCHA/verification and sign-in banners on page load and during polling. |
+| Headless tab park (`about:blank`) | `3000ms` (3s) | `backend.py:1337, 1388` | Navigation timeout when parking a reused headless tab to `about:blank` on exit to prevent background CPU usage. |
 
 ### UI Mode, Model & Thinking-Level Selection
 
@@ -58,25 +58,25 @@ These are internal bounds used for DOM hydration, resilient clicking, browser pr
 | `ensure_ui_mode` toggle lookup | `15000ms` (required Task) / `2000ms` (Chat or optional) | `dom_extract.py:568` | Maximum wait for the Task/Chat mode toggle button to mount in the DOM. |
 | `ensure_ui_mode` Chat-mode fallback probe | `1000ms` (1s) | `dom_extract.py:572` | Secondary check for the Task button when Chat is requested; if neither exists, the account is assumed to be in Chat-only mode. |
 | `ensure_ui_mode` click / verify / re-locate | `5000ms` click, `3000ms` force/visible/JS, `2.0s` verify (`0.1s` poll) | `dom_extract.py:550-643` | Timeouts for clicking the mode toggle, falling back to force/JS click on Wayland/occluded windows, and verifying the active ARIA/CSS state. |
-| `_select_model` picker lookup | `10000ms` initial / `5000ms` retry | `backend.py:777, 821` | Maximum wait for the Gemini model picker button to appear before opening the model menu. |
-| `_select_model` menu options & JS fallback | `3000ms` (3s) | `backend.py:825-828, 873` | Wait for model dropdown options to become visible after clicking the picker, and timeout for JS click fallback. |
-| `_select_model` verification | `2.0s` (`0.05s` poll) | `backend.py:758` | How long to poll the picker label after clicking a model option to verify the requested model actually took effect. |
+| `_select_model` picker lookup | `10000ms` initial / `5000ms` retry | `backend.py:766, 810` | Maximum wait for the Gemini model picker button to appear before opening the model menu. |
+| `_select_model` menu options & JS fallback | `3000ms` (3s) | `backend.py:814-817, 862` | Wait for model dropdown options to become visible after clicking the picker, and timeout for JS click fallback. |
+| `_select_model` verification | `2.0s` (`0.05s` poll) | `backend.py:747` | How long to poll the picker label after clicking a model option to verify the requested model actually took effect. |
 | `select_thinking_level` picker / trigger / options / verify | `5000ms` picker, `3000ms` trigger/options, `2.0s` verify (`0.05s` poll) | `model_match.py:233-259` | Timeouts for opening the model menu, locating the "Thinking level" submenu and options, and confirming the selected level. |
 
 ### Clicks, Sending, Approvals & Response Streaming
 
 | Constant / Parameter | Value | Source | Plain-Language Description |
 | :--- | :--- | :--- | :--- |
-| `_first_visible` default & per-selector probe | `3000ms` default; `50–150ms` per selector slice | `backend.py:430-434` | Default overall wait when searching ordered fallback selectors, split into short round-robin probes so later selectors aren't starved. |
-| `_wait_actionable` | `3000ms` (3s) | `backend.py:338` | Maximum wait for a button/control to become both visible and enabled before clicking. |
-| `click_locator_resilient` | `5000ms` normal / `3000ms` force & JS fallback | `dom_extract.py:502-503`, `backend.py:356`, `approvals.py:358` | Click timeout before falling back to `force=True` and optional DOM `el.click()` when rAF stability checks stall on occluded windows. |
+| `_first_visible` default & per-selector probe | `3000ms` default; `50–150ms` per selector slice | `backend.py:440-444` | Default overall wait when searching ordered fallback selectors, split into short round-robin probes so later selectors aren't starved. |
+| `_wait_actionable` | `3000ms` (3s) | `backend.py:348` | Maximum wait for a button/control to become both visible and enabled before clicking. |
+| `click_locator_resilient` | `5000ms` normal / `3000ms` force & JS fallback | `dom_extract.py:502-503`, `backend.py:366`, `approvals.py:358` | Click timeout before falling back to `force=True` and optional DOM `el.click()` when rAF stability checks stall on occluded windows. |
 | `_locator_actionable_now` / `_get_attr_fast` | `500ms` / `250ms` | `dom_extract.py:337, 465` | Short guard timeouts on `is_enabled()` and `get_attribute()` probes so detached or re-rendering elements never hang. |
-| `send_button` lookup & JS fallback | `3000ms` (3s) | `backend.py:371, 1058, 1229` | Wait for the Send button before submitting (falls back to pressing `Enter` if not found). |
+| `send_button` lookup & JS fallback | `3000ms` (3s) | `backend.py:381, 1062, 1233` | Wait for the Send button before submitting (falls back to pressing `Enter` if not found). |
 | `handle_approval_card` post-click settle | `1.0s` (`3000ms` JS fallback) | `approvals.py:362, 378` | How long to wait for an approval card to dismiss/disable after clicking before trying a JS click fallback. |
 | `ReplyStability` | `3` samples, `2.0s` min interval | `model_match.py:25` | Requires identical non-busy response text across 3 samples spaced at least 2s apart (~4s quiet window) before treating a reply as finished in MCP mode. |
 | `_on_dom_activity` task-TTL touch throttle | `30.0s` | `runner.py:273` | Minimum interval between extending the on-disk MCP task TTL when DOM activity is observed, avoiding excessive lock/disk writes. |
-| `_reload_and_recover` response container wait | `3000ms` (3s) | `backend.py:1112` | Wait for response containers to render after reloading `chat_url` on timeout or transient UI error. |
-| `stop_button` lookup & click on timeout | `1000ms` lookup / `2000ms` click | `backend.py:1285-1289` | Timeout for finding and clicking Gemini's Stop button when an `ask` turn times out. |
+| `_reload_and_recover` response container wait | `3000ms` (3s) | `backend.py:1116` | Wait for response containers to render after reloading `chat_url` on timeout or transient UI error. |
+| `stop_button` lookup & click on timeout | `1000ms` lookup / `2000ms` click | `backend.py:1289-1293` | Timeout for finding and clicking Gemini's Stop button when an `ask` turn times out. |
 
 ### Browser Lifecycle, CDP & Idle Reaper
 
@@ -94,7 +94,7 @@ These are internal bounds used for DOM hydration, resilient clicking, browser pr
 
 | Constant / Parameter | Value | Source | Plain-Language Description |
 | :--- | :--- | :--- | :--- |
-| `probe_raf_active` | `300ms` (+`500ms` outer `asyncio.wait_for` guard) | `dom_extract.py:391, 404`, `backend.py:394`, `dom_inspect.py:669` | Probe timeout to detect whether `requestAnimationFrame` is firing or stalled (e.g. occluded Wayland window). |
+| `probe_raf_active` | `300ms` (+`500ms` outer `asyncio.wait_for` guard) | `dom_extract.py:391, 404`, `backend.py:404`, `dom_inspect.py:669` | Probe timeout to detect whether `requestAnimationFrame` is firing or stalled (e.g. occluded Wayland window). |
 | Failure diagnostic screenshot | `5000ms` (5s) | `dom_inspect.py:744` | Timeout for capturing the PNG screenshot saved alongside failure diagnostic JSON files. |
 | `pacing.py` state file lock | `30.0s` | `pacing.py:78, 140` | FileLock timeout when reading or updating per-profile pacing/daily-cap state. |
 | `task_queue.py` queue file lock | `10.0s` | `task_queue.py:197-377` | FileLock timeout when enqueuing, reading, touching, failing, or reporting MCP task records. |

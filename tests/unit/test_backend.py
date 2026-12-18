@@ -3037,7 +3037,8 @@ def test_ask_warmup_reloads_and_recovers_from_cold_page_hydration_errors(
         )
     )
     assert ans.response == "Recovered reply"
-    assert len(goto_calls) >= 1
+    expected_gotos = 2 if failure_kind == "goto_ssl_error" else 1
+    assert len(goto_calls) == expected_gotos
 
 
 @pytest.mark.parametrize(
@@ -3138,3 +3139,122 @@ def test_ask_warmup_does_not_retry_fatal_or_non_hydration_errors(
     assert exc_info.value.code == code
     assert attempts == 1
     assert goto_calls == []
+
+
+def test_ask_warmup_exhaustion_bare_timeout_and_non_goto_isolation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import sys
+    import types
+
+    import gemdelegate.backend as backend_mod
+    from gemdelegate.backend import PlaywrightBackend, _is_transient_goto_error
+    from gemdelegate.browser_cdp import BrowserMetadata
+
+    assert _is_transient_goto_error(TimeoutError()) is True
+
+    goto_timeouts: list[int] = []
+
+    class _FakePage:
+        url = "about:blank"
+
+        async def goto(self, _url: str, **kw: object) -> None:
+            goto_timeouts.append(int(kw.get("timeout", 0)))  # type: ignore[arg-type]
+            raise TimeoutError()
+
+        async def close(self) -> None:
+            return None
+
+    class _FakeBrowser:
+        async def close(self) -> None:
+            return None
+
+    class _FakeChromium:
+        executable_path = "/fake/chrome"
+
+        async def connect_over_cdp(self, _ws: str) -> _FakeBrowser:
+            return _FakeBrowser()
+
+    class _FakePW:
+        chromium = _FakeChromium()
+
+        async def __aenter__(self) -> _FakePW:
+            return self
+
+        async def __aexit__(self, *_a: object) -> None:
+            return None
+
+    fake_mod = types.ModuleType("playwright.async_api")
+    fake_mod.async_playwright = lambda: _FakePW()  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "playwright.async_api", fake_mod)
+    monkeypatch.setattr(
+        backend_mod,
+        "ensure_cdp_browser",
+        lambda *_a, **_kw: BrowserMetadata(
+            pid=1, ws_url="ws://127.0.0.1:9222/1", proxy_url="socks5://127.0.0.1:1", timezone="UTC"
+        ),
+    )
+
+    async def _fast_sleep(_d: float) -> None:
+        return None
+
+    # 1. Bare TimeoutError on page.goto retries up to warmup_reloads then re-raises TimeoutError
+    be = PlaywrightBackend(sleep_fn=_fast_sleep, warmup_reloads=2, warmup_backoff_s=0.0)
+    fake_page = _FakePage()
+
+    async def _acq(*_a: object, **_kw: object) -> tuple[Any, bool]:
+        return fake_page, False
+
+    monkeypatch.setattr(be, "_acquire_page", _acq)
+
+    with pytest.raises(TimeoutError):
+        asyncio.run(
+            be.ask(
+                prompt="hello",
+                profile_dir=tmp_path,
+                proxy_url="socks5://127.0.0.1:1",
+                timezone="UTC",
+                model=None,
+                chat_url=None,
+                timeout_s=5.0,
+                poll_interval_ms=5,
+                settle_ms=0,
+                headed=True,
+                max_concurrency=1,
+                page_load_timeout_s=10.0,
+            )
+        )
+    assert len(goto_timeouts) == 3  # initial attempt + 2 reloads
+
+    # 2. Non-goto TimeoutError (e.g. inside _handle_known_or_unknown_dialogs) is NOT misclassified as goto reload
+    goto_timeouts.clear()
+    fake_page.url = "https://gemini.google.com/app"
+
+    async def _noop(*_a: object, **_kw: object) -> str:
+        return "side@example.com"
+
+    async def _boom_dialog(_page: Any) -> bool:
+        raise RuntimeError("dialog timeout waiting for inner_text")
+
+    monkeypatch.setattr(be, "_check_page_state", _noop)
+    monkeypatch.setattr(be, "_wait_for_page_identity", _noop)
+    monkeypatch.setattr(be, "_handle_known_or_unknown_dialogs", _boom_dialog)
+
+    with pytest.raises(RuntimeError, match="dialog timeout"):
+        asyncio.run(
+            be.ask(
+                prompt="hello",
+                profile_dir=tmp_path,
+                proxy_url="socks5://127.0.0.1:1",
+                timezone="UTC",
+                model=None,
+                chat_url=None,
+                timeout_s=5.0,
+                poll_interval_ms=5,
+                settle_ms=0,
+                headed=True,
+                max_concurrency=1,
+                page_load_timeout_s=10.0,
+            )
+        )
+    assert goto_timeouts == []

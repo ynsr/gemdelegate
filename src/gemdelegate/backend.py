@@ -126,8 +126,18 @@ def _is_transient_goto_error(exc: Exception) -> bool:
     """Return True if page.goto failed with a transient network/TLS/timeout error."""
     if isinstance(exc, (GemdelegateError, KeyboardInterrupt, asyncio.CancelledError)):
         return False
+    if isinstance(exc, TimeoutError):
+        return True
     msg = str(exc).lower()
     return any(marker in msg for marker in _TRANSIENT_GOTO_MARKERS)
+
+
+class _TransientGotoRetry(Exception):
+    """Internal signal that page.goto failed with a retryable transient error."""
+
+    def __init__(self, cause: Exception) -> None:
+        super().__init__(str(cause))
+        self.cause = cause
 
 WEBRTC_DISABLE_INIT_SCRIPT = """
 (() => {
@@ -509,17 +519,23 @@ class PlaywrightBackend(GeminiBackend):
             return f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
         return parsed.path or raw_url
 
-    async def _check_page_state(self, page: Any, http_statuses: list[tuple[str, int]] | None = None) -> None:
+    def _check_http_and_url_state(self, page: Any, http_statuses: list[tuple[str, int]] | None = None) -> None:
         # 1. Language-independent HTTP response status checks (429 / 403)
         for resp_url, status in list(http_statuses or ()):
             if status == 429:
                 safe_resp_url = self._redact_url(resp_url)
-                raise GemdelegateError("RATE_LIMITED", f"Gemini returned HTTP 429 ({safe_resp_url})",
-                    "wait for rate limit cooldown; do not switch profiles to bypass limits")
+                raise GemdelegateError(
+                    "RATE_LIMITED",
+                    f"Gemini returned HTTP 429 ({safe_resp_url})",
+                    "wait for rate limit cooldown; do not switch profiles to bypass limits",
+                )
             if status == 403 and "gemini.google.com" in resp_url:
                 safe_resp_url = self._redact_url(resp_url)
-                raise GemdelegateError("VERIFICATION_REQUIRED", f"Gemini returned HTTP 403 ({safe_resp_url})",
-                    "inspect the profile in a headed browser and run `gmd profile resume <name>`")
+                raise GemdelegateError(
+                    "VERIFICATION_REQUIRED",
+                    f"Gemini returned HTTP 403 ({safe_resp_url})",
+                    "inspect the profile in a headed browser and run `gmd profile resume <name>`",
+                )
 
         # 2. Language-independent URL redirect checks
         url = str(getattr(page, "url", "") or "")
@@ -533,9 +549,13 @@ class PlaywrightBackend(GeminiBackend):
             )
         if "/sorry/" in path or path == "/sorry":
             raise GemdelegateError(
-                "VERIFICATION_REQUIRED", f"redirected to Google unusual-traffic/CAPTCHA page ({safe_url})",
+                "VERIFICATION_REQUIRED",
+                f"redirected to Google unusual-traffic/CAPTCHA page ({safe_url})",
                 "resolve manually in a headed browser, then run `gmd profile resume <name>`",
             )
+
+    async def _check_page_state(self, page: Any, http_statuses: list[tuple[str, int]] | None = None) -> None:
+        self._check_http_and_url_state(page, http_statuses)
 
         # 3. Language-independent html[lang] check (warn if non-English)
         with contextlib.suppress(Exception):
@@ -584,38 +604,7 @@ class PlaywrightBackend(GeminiBackend):
         self, page: Any, http_statuses: list[tuple[str, int]] | None = None
     ) -> None:
         """Fast non-blocking check for fatal HTTP/URL/DOM stop conditions during hydration polling."""
-        for resp_url, status in list(http_statuses or ()):
-            if status == 429:
-                safe_resp_url = self._redact_url(resp_url)
-                raise GemdelegateError(
-                    "RATE_LIMITED",
-                    f"Gemini returned HTTP 429 ({safe_resp_url})",
-                    "wait for rate limit cooldown; do not switch profiles to bypass limits",
-                )
-            if status == 403 and "gemini.google.com" in resp_url:
-                safe_resp_url = self._redact_url(resp_url)
-                raise GemdelegateError(
-                    "VERIFICATION_REQUIRED",
-                    f"Gemini returned HTTP 403 ({safe_resp_url})",
-                    "inspect the profile in a headed browser and run `gmd profile resume <name>`",
-                )
-        url = str(getattr(page, "url", "") or "")
-        parsed = urlparse(url)
-        host = (parsed.hostname or "").lower()
-        path = (parsed.path or "").lower()
-        safe_url = self._redact_url(url)
-        if host == "accounts.google.com" or host.endswith(".accounts.google.com"):
-            raise GemdelegateError(
-                "LOGIN_REQUIRED",
-                f"redirected to Google sign-in ({safe_url})",
-                "run `gmd login --profile <name>`",
-            )
-        if "/sorry/" in path or path == "/sorry":
-            raise GemdelegateError(
-                "VERIFICATION_REQUIRED",
-                f"redirected to Google unusual-traffic/CAPTCHA page ({safe_url})",
-                "resolve manually in a headed browser, then run `gmd profile resume <name>`",
-            )
+        self._check_http_and_url_state(page, http_statuses)
         if await self._any_visible_now(page, self.selectors.verification_indicator):
             raise GemdelegateError(
                 "VERIFICATION_REQUIRED",
@@ -950,24 +939,43 @@ class PlaywrightBackend(GeminiBackend):
                     try:
                         if warmup_attempt > 0:
                             http_statuses.clear()
+                        remaining_budget_s = max(1.0, warmup_deadline - time.monotonic())
+                        goto_timeout_s = page_load_timeout_s if warmup_attempt == 0 else min(
+                            page_load_timeout_s, remaining_budget_s
+                        )
                         if warmup_attempt > 0 or initial_page_url != target_url.rstrip("/"):
-                            await page.goto(
-                                target_url,
-                                wait_until="domcontentloaded",
-                                timeout=max(1000, int(page_load_timeout_s * 1000)),
-                            )
+                            try:
+                                await page.goto(
+                                    target_url,
+                                    wait_until="domcontentloaded",
+                                    timeout=max(1000, int(goto_timeout_s * 1000)),
+                                )
+                            except Exception as goto_exc:
+                                if _is_transient_goto_error(goto_exc):
+                                    raise _TransientGotoRetry(goto_exc) from goto_exc
+                                raise
                         await self._check_page_state(page, http_statuses)
+                        attempt_identity_timeout_s = (
+                            identity_timeout_s
+                            if warmup_attempt == 0
+                            else min(identity_timeout_s, max(1.0, warmup_deadline - time.monotonic()))
+                        )
                         await self._wait_for_page_identity(
                             page,
                             profile_dir,
                             forbidden_emails_sha256,
-                            timeout_s=identity_timeout_s,
+                            timeout_s=attempt_identity_timeout_s,
                             http_statuses=http_statuses,
                         )
                         await self._handle_known_or_unknown_dialogs(page)
 
                         composer_started = time.monotonic()
-                        composer_timeout_ms = min(30000, max(10000, int(page_load_timeout_s * 1000)))
+                        base_composer_ms = min(30000, max(10000, int(page_load_timeout_s * 1000)))
+                        composer_timeout_ms = (
+                            base_composer_ms
+                            if warmup_attempt == 0
+                            else min(base_composer_ms, max(1000, int((warmup_deadline - time.monotonic()) * 1000)))
+                        )
                         composer = await self._first_visible(
                             page, self.selectors.composer, timeout_ms=composer_timeout_ms
                         )
@@ -1026,14 +1034,10 @@ class PlaywrightBackend(GeminiBackend):
                                 )
                             continue
                         raise
-                    except Exception as exc:
-                        if (
-                            warmup_attempt < max_warmup_reloads
-                            and _is_transient_goto_error(exc)
-                            and time.monotonic() < warmup_deadline
-                        ):
+                    except _TransientGotoRetry as retry_exc:
+                        if warmup_attempt < max_warmup_reloads and time.monotonic() < warmup_deadline:
                             print(
-                                f"warning: Gemini page load hit transient error ({exc}); "
+                                f"warning: Gemini page load hit transient error ({retry_exc.cause}); "
                                 f"reloading (attempt {warmup_attempt + 1}/{max_warmup_reloads})",
                                 file=sys.stderr,
                             )
@@ -1042,7 +1046,7 @@ class PlaywrightBackend(GeminiBackend):
                                     min(self.warmup_backoff_s, max(0.0, warmup_deadline - time.monotonic()))
                                 )
                             continue
-                        raise
+                        raise retry_exc.cause from None
 
                 before_count, _before_last_fp = await snapshot_responses(page, self.selectors.response_container)
                 before_activity_count = await snapshot_activity_containers(page)
