@@ -129,7 +129,13 @@ async def browse_and_inspect(
                     timeout=max(1000, int(cfg.limits.page_load_timeout_s * 1000)),
                 )
                 await be._check_page_state(page, http_statuses)
-                await be._verify_page_identity(page, profile_dir, cfg.forbidden_emails_sha256)
+                await be._wait_for_page_identity(
+                    page,
+                    profile_dir,
+                    cfg.forbidden_emails_sha256,
+                    timeout_s=min(15.0, max(5.0, cfg.limits.page_load_timeout_s / 4.0)),
+                    http_statuses=http_statuses,
+                )
                 await be._first_visible(page, be.selectors.composer, timeout_ms=10000)
                 await be._check_page_state(page, http_statuses)
                 authenticated = True

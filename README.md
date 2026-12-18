@@ -59,6 +59,7 @@ Config lives at `GEMDELEGATE_CONFIG_DIR/config.toml` (defaults to platformdirs u
 Guides:
 - [docs/tunnels.md](docs/tunnels.md) — Public HTTPS ingress options (Tailscale Funnel, Cloudflare Tunnel, ngrok, VPS reverse proxy, private VPN & port-forward caveats).
 - [docs/mcp-hub-setup.md](docs/mcp-hub-setup.md) — Registering `gmd mcp-stdio` in `GemBridge` `/ui`, workspace roots, `[approvals]`, and the M7 Supervised Live Test Protocol.
+- [docs/timeouts.md](docs/timeouts.md) — Complete reference table of all configurable and internal timeouts, watchdogs, TTLs, and delays across the codebase.
 
 ## Contract
 
