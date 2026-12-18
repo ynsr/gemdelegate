@@ -2215,3 +2215,82 @@ def test_select_model_js_fallback_and_dump_dom_on_gate_mismatch(monkeypatch, tmp
         )
     assert exc_gate.value.code == "GATE_MISMATCH"
     assert dumped == [dump_dir]
+
+
+def test_wayland_x11_fallback_args_and_stale_flag_detection(monkeypatch) -> None:
+    from gemdelegate.browser_cdp import compute_launch_flags_hash, has_stale_launch_flags
+    from gemdelegate.locking import BrowserMetadata
+
+    monkeypatch.setattr("gemdelegate.browser_cdp.sys.platform", "linux")
+    monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
+    monkeypatch.setenv("DISPLAY", ":0")
+    monkeypatch.setenv("XDG_SESSION_TYPE", "wayland")
+
+    cdp_args = build_chromium_args("socks5://localhost:20170", remote_debugging_port=0, headed=True)
+    assert "--ozone-platform=x11" in cdp_args
+
+    # Headless, standalone login, and explicit user ozone override do not inject --ozone-platform=x11.
+    assert "--ozone-platform=x11" not in build_chromium_args(
+        "socks5://localhost:20170", remote_debugging_port=0, headed=False
+    )
+    assert "--ozone-platform=x11" not in build_chromium_args(
+        "socks5://localhost:20170", remote_debugging_port=None, headed=True
+    )
+    override_args = build_chromium_args(
+        "socks5://localhost:20170",
+        extra_args=["--ozone-platform=wayland"],
+        remote_debugging_port=0,
+        headed=True,
+    )
+    assert "--ozone-platform=x11" not in override_args
+    assert "--ozone-platform=wayland" in override_args
+
+    # Hash includes the XWayland flag for headed browsers, so pre-fix native-Wayland Chrome is flagged stale.
+    old_hash = compute_launch_flags_hash(headed=False)
+    new_hash = compute_launch_flags_hash(headed=True)
+    assert old_hash != new_hash
+    stale_meta = BrowserMetadata(
+        pid=1234,
+        ws_url="ws://127.0.0.1:9222/devtools/browser/1",
+        proxy_url="socks5://localhost:20170",
+        timezone="UTC",
+        headed=True,
+        launch_flags_hash=old_hash,
+    )
+    assert has_stale_launch_flags(stale_meta) is True
+
+    # Pure Wayland without DISPLAY (no XWayland) or native X11 without WAYLAND_DISPLAY omits the flag.
+    monkeypatch.delenv("DISPLAY", raising=False)
+    assert "--ozone-platform=x11" not in build_chromium_args(
+        "socks5://localhost:20170", remote_debugging_port=0, headed=True
+    )
+    monkeypatch.setenv("DISPLAY", ":0")
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+    monkeypatch.setenv("XDG_SESSION_TYPE", "x11")
+    assert "--ozone-platform=x11" not in build_chromium_args(
+        "socks5://localhost:20170", remote_debugging_port=0, headed=True
+    )
+
+
+def test_select_model_missing_picker_includes_ui_diagnostics(monkeypatch) -> None:
+    from gemdelegate.backend import PlaywrightBackend
+
+    be = PlaywrightBackend()
+
+    class _DiagPage:
+        url = "https://gemini.google.com/app?foo=secret"
+
+        async def evaluate(self, _script: str) -> str:
+            return "visible"
+
+    async def _never_found(_page: Any, _sels: tuple[str, ...], timeout_ms: int = 3000) -> None:
+        return None
+
+    monkeypatch.setattr(be, "_first_visible", _never_found)
+    with pytest.raises(GemdelegateError) as exc_info:
+        asyncio.run(be._select_model(_DiagPage(), "Neon"))
+    assert exc_info.value.code == "GATE_MISMATCH"
+    assert "url=https://gemini.google.com/app" in exc_info.value.message
+    assert "secret" not in exc_info.value.message
+    assert "visibility=visible" in exc_info.value.message
+    assert "gmd browser stop" in exc_info.value.hint

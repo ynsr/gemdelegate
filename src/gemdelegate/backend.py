@@ -582,10 +582,14 @@ class PlaywrightBackend(GeminiBackend):
         candidates = parse_model_candidates(model)
         if not candidates:
             return
+        picker_started = time.monotonic()
         btn = await self._first_visible(page, self.selectors.model_picker_button, timeout_ms=5000)
         if btn is None:
+            diag = await self._collect_ui_diagnostics(page, waited_s=time.monotonic() - picker_started)
             raise GemdelegateError(
-                "GATE_MISMATCH", "could not locate Gemini model picker", "check selectors config"
+                "GATE_MISMATCH",
+                f"could not locate Gemini model picker{diag}",
+                "check selectors config or run `gmd browser stop` if Chrome was occluded on Wayland",
             )
         current_label = await self._read_picker_label(btn)
         if current_label and match_model_candidate([candidates[0]], [(current_label, True)]) is not None:
@@ -617,10 +621,14 @@ class PlaywrightBackend(GeminiBackend):
 
         for attempt in range(len(candidates)):
             if attempt > 0:
+                retry_started = time.monotonic()
                 btn = await self._first_visible(page, self.selectors.model_picker_button, timeout_ms=5000)
                 if btn is None:
+                    diag = await self._collect_ui_diagnostics(page, waited_s=time.monotonic() - retry_started)
                     raise GemdelegateError(
-                        "GATE_MISMATCH", "could not locate Gemini model picker", "check selectors config"
+                        "GATE_MISMATCH",
+                        f"could not locate Gemini model picker{diag}",
+                        "check selectors config or run `gmd browser stop` if Chrome was occluded on Wayland",
                     )
             await self._click_and_pace(btn)
             first_opt = await self._first_visible(page, self.selectors.model_option, timeout_ms=3000)

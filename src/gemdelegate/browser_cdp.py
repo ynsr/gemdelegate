@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 import urllib.request
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -100,14 +101,48 @@ _CDP_BACKGROUND_ARGS = [
 ]
 
 
+def _wayland_x11_fallback_args(
+    *,
+    extra_args: list[str] | None = None,
+    headed: bool = True,
+    env: Mapping[str, str] | None = None,
+) -> list[str]:
+    """Force XWayland (--ozone-platform=x11) for headed CDP Chrome on Linux Wayland.
+
+    On native Wayland, Chromium's WaylandFrameManager suspends frame production
+    when the window is occluded even with --disable-backgrounding-occluded-windows,
+    freezing requestAnimationFrame/BeginMainFrame and preventing deferred Gemini
+    UI components (such as the model picker) from mounting.
+    """
+    if not headed or not sys.platform.startswith("linux"):
+        return []
+    for arg in extra_args or ():
+        if (
+            arg in {"--ozone-platform", "--ozone-platform-hint"}
+            or arg.startswith("--ozone-platform=")
+            or arg.startswith("--ozone-platform-hint=")
+        ):
+            return []
+    source_env = os.environ if env is None else env
+    on_wayland = (
+        bool(source_env.get("WAYLAND_DISPLAY"))
+        or source_env.get("XDG_SESSION_TYPE", "").strip().lower() == "wayland"
+    )
+    if on_wayland and source_env.get("DISPLAY"):
+        return ["--ozone-platform=x11"]
+    return []
+
+
 def compute_launch_flags_hash(
     *,
     extra_args: list[str] | None = None,
     password_store: str = "basic",
+    headed: bool = True,
 ) -> str:
     """Return a short deterministic digest of the non-ephemeral CDP Chrome launch flags."""
     base = [a for a in BASE_LAUNCH_ARGS if password_store == "basic" or not a.startswith("--password-store=")]
-    flags = [*base, *_CDP_BACKGROUND_ARGS, *(extra_args or ())]
+    ozone = _wayland_x11_fallback_args(extra_args=extra_args, headed=headed)
+    flags = [*base, *_CDP_BACKGROUND_ARGS, *ozone, *(extra_args or ())]
     payload = "\x00".join(flags).encode("utf-8")
     return hashlib.sha256(payload).hexdigest()[:16]
 
@@ -119,7 +154,11 @@ def has_stale_launch_flags(
     password_store: str = "basic",
 ) -> bool:
     """Return True if a running managed browser was launched with different or older flags."""
-    expected = compute_launch_flags_hash(extra_args=extra_args, password_store=password_store)
+    expected = compute_launch_flags_hash(
+        extra_args=extra_args,
+        password_store=password_store,
+        headed=meta.headed,
+    )
     return meta.launch_flags_hash != expected
 
 
@@ -128,6 +167,8 @@ def build_chromium_args(
     extra_args: list[str] | None = None,
     remote_debugging_port: int | None = None,
     password_store: str = "basic",
+    *,
+    headed: bool = True,
 ) -> list[str]:
     base = [a for a in BASE_LAUNCH_ARGS if password_store == "basic" or not a.startswith("--password-store=")]
     args = [f"--proxy-server={proxy_url}", *base]
@@ -135,6 +176,7 @@ def build_chromium_args(
         args.extend(
             [
                 *_CDP_BACKGROUND_ARGS,
+                *_wayland_x11_fallback_args(extra_args=extra_args, headed=headed),
                 "--remote-debugging-address=127.0.0.1",
                 f"--remote-debugging-port={remote_debugging_port}",
             ]
@@ -253,7 +295,13 @@ def spawn_cdp_browser(
     with contextlib.suppress(OSError):
         devtools_file.unlink()
 
-    args = build_chromium_args(proxy_url, extra_args, remote_debugging_port=0, password_store=password_store)
+    args = build_chromium_args(
+        proxy_url,
+        extra_args,
+        remote_debugging_port=0,
+        password_store=password_store,
+        headed=headed,
+    )
     if not headed:
         args.append("--headless=new")
     args.append(f"--user-data-dir={profile_dir}")
@@ -301,7 +349,11 @@ def spawn_cdp_browser(
             "timed out waiting for Chromium CDP endpoint",
             "verify Playwright Chromium is installed (`playwright install chromium`)",
         )
-    flags_hash = compute_launch_flags_hash(extra_args=extra_args, password_store=password_store)
+    flags_hash = compute_launch_flags_hash(
+        extra_args=extra_args,
+        password_store=password_store,
+        headed=headed,
+    )
     meta = BrowserMetadata(
         pid=proc.pid,
         ws_url=ws_url,

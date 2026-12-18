@@ -88,6 +88,13 @@ def test_live_gemini_ui_smoke() -> None:
                 assert task_ok is True
                 task_s = time.monotonic() - t0
 
+                picker = await be._first_visible(page, be.selectors.model_picker_button, timeout_ms=5000)
+                picker_s = time.monotonic() - t0
+                assert picker is not None, (
+                    f"model picker did not hydrate within 5s after Task toggle (url={page.url}); "
+                    "on Wayland, run `gmd browser stop` so Chrome restarts with XWayland (--ozone-platform=x11)"
+                )
+
                 chat_ok = await ensure_ui_mode(
                     page,
                     "chat",
@@ -100,7 +107,7 @@ def test_live_gemini_ui_smoke() -> None:
                 total_s = time.monotonic() - t0
                 print(
                     f"\n[live-smoke] profile={prof_name!r} composer={composer_s:.2f}s "
-                    f"task_toggle={task_s:.2f}s chat_toggle={total_s:.2f}s stale_flags={stale}"
+                    f"task_toggle={task_s:.2f}s picker={picker_s:.2f}s chat_toggle={total_s:.2f}s stale_flags={stale}"
                 )
             finally:
                 with contextlib.suppress(Exception):
