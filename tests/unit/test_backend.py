@@ -2272,25 +2272,72 @@ def test_wayland_x11_fallback_args_and_stale_flag_detection(monkeypatch) -> None
     )
 
 
-def test_select_model_missing_picker_includes_ui_diagnostics(monkeypatch) -> None:
+def test_select_model_missing_picker_includes_ui_diagnostics(monkeypatch, tmp_path: Path) -> None:
+    import json
+
     from gemdelegate.backend import PlaywrightBackend
+    from gemdelegate.dom_inspect import write_failure_diagnostic
 
     be = PlaywrightBackend()
 
     class _DiagPage:
         url = "https://gemini.google.com/app?foo=secret"
 
-        async def evaluate(self, _script: str) -> str:
-            return "visible"
+        async def evaluate(self, script: str) -> Any:
+            if "visibilityState" in script:
+                return "visible"
+            if "requestAnimationFrame" in script:
+                return False
+            if "bard-mode-switcher" in script:
+                return {"hosts": {"bard-mode-switcher": False}, "input_area_ready": True}
+            return {
+                "custom_tags": ["INPUT-AREA-V2", "CHAT-SPARK-TOGGLE"],
+                "input_area_class": "input-area is-zero-state children-ready",
+                "visible_buttons": [
+                    {
+                        "data_test_id": "",
+                        "aria_label": "Google Account: Jane Doe (jane@example.com)",
+                        "text": "Task",
+                    }
+                ],
+            }
 
     async def _never_found(_page: Any, _sels: tuple[str, ...], timeout_ms: int = 3000) -> None:
         return None
 
     monkeypatch.setattr(be, "_first_visible", _never_found)
+    page = _DiagPage()
     with pytest.raises(GemdelegateError) as exc_info:
-        asyncio.run(be._select_model(_DiagPage(), "Neon"))
+        asyncio.run(be._select_model(page, "Neon"))
     assert exc_info.value.code == "GATE_MISMATCH"
     assert "url=https://gemini.google.com/app" in exc_info.value.message
     assert "secret" not in exc_info.value.message
     assert "visibility=visible" in exc_info.value.message
+    assert "raf=stalled" in exc_info.value.message
+    assert "hosts=bard-mode-switcher:missing" in exc_info.value.message
+    assert "input_area_ready=true" in exc_info.value.message
     assert "gmd browser stop" in exc_info.value.hint
+
+    # Ring-buffered failure diagnostic redacts emails/account labels and prunes older files.
+    diag_dir = tmp_path / "diagnostics"
+    paths = [
+        asyncio.run(
+            write_failure_diagnostic(
+                page,
+                error_code="GATE_MISMATCH",
+                error_message="failed for jane@example.com",
+                directory=diag_dir,
+                keep_last=2,
+            )
+        )
+        for _ in range(3)
+    ]
+    assert all(p is not None and p.exists() for p in paths[-2:])
+    assert len(list(diag_dir.glob("diag-*.json"))) == 2
+    latest = paths[-1]
+    assert latest is not None
+    payload = json.loads(latest.read_text(encoding="utf-8"))
+    assert payload["raf_active"] is False
+    assert payload["url"] == "https://gemini.google.com/app"
+    assert "jane@example.com" not in json.dumps(payload)
+    assert payload["custom_tags"] == ["INPUT-AREA-V2", "CHAT-SPARK-TOGGLE"]

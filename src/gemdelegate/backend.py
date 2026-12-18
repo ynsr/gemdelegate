@@ -27,15 +27,17 @@ from .dom_extract import (
     ensure_ui_mode,
     is_transient_ui_error,
     prepare_composer_prompt,
+    probe_raf_active,
     read_composer_text,
     read_new_response,
     read_page_visibility_state,
     read_response_activity_fingerprint,
+    read_ui_host_state,
     snapshot_activity_containers,
     snapshot_responses,
     try_js_click_if_actionable,
 )
-from .dom_inspect import IDENTITY_SELECTORS, dump_page_dom
+from .dom_inspect import IDENTITY_SELECTORS, dump_page_dom, write_failure_diagnostic
 from .errors import GemdelegateError
 from .model_match import (
     ReplyStability,
@@ -325,7 +327,13 @@ class PlaywrightBackend(GeminiBackend):
         await composer.press("Enter")
         await self._pace_after_click()
 
-    async def _collect_ui_diagnostics(self, page: Any, *, waited_s: float | None = None) -> str:
+    async def _collect_ui_diagnostics(
+        self,
+        page: Any,
+        *,
+        waited_s: float | None = None,
+        host_tags: tuple[str, ...] = (),
+    ) -> str:
         parts: list[str] = []
         raw_url = str(getattr(page, "url", "") or "")
         if raw_url:
@@ -335,6 +343,20 @@ class PlaywrightBackend(GeminiBackend):
         vis_state = await read_page_visibility_state(page)
         if vis_state:
             parts.append(f"visibility={vis_state}")
+        raf_active = await probe_raf_active(page, timeout_ms=300)
+        if raf_active is not None:
+            parts.append(f"raf={'ok' if raf_active else 'stalled'}")
+        if host_tags:
+            host_state = await read_ui_host_state(page, host_tags)
+            hosts = host_state.get("hosts")
+            if isinstance(hosts, dict) and hosts:
+                host_summary = ",".join(
+                    f"{tag}:{'present' if present else 'missing'}" for tag, present in hosts.items()
+                )
+                parts.append(f"hosts={host_summary}")
+            ia_ready = host_state.get("input_area_ready")
+            if isinstance(ia_ready, bool):
+                parts.append(f"input_area_ready={str(ia_ready).lower()}")
         return f" ({', '.join(parts)})" if parts else ""
 
     async def _input_prompt(self, page: Any, composer: Any, text: str) -> None:
@@ -585,7 +607,11 @@ class PlaywrightBackend(GeminiBackend):
         picker_started = time.monotonic()
         btn = await self._first_visible(page, self.selectors.model_picker_button, timeout_ms=5000)
         if btn is None:
-            diag = await self._collect_ui_diagnostics(page, waited_s=time.monotonic() - picker_started)
+            diag = await self._collect_ui_diagnostics(
+                page,
+                waited_s=time.monotonic() - picker_started,
+                host_tags=("bard-mode-switcher",),
+            )
             raise GemdelegateError(
                 "GATE_MISMATCH",
                 f"could not locate Gemini model picker{diag}",
@@ -624,7 +650,11 @@ class PlaywrightBackend(GeminiBackend):
                 retry_started = time.monotonic()
                 btn = await self._first_visible(page, self.selectors.model_picker_button, timeout_ms=5000)
                 if btn is None:
-                    diag = await self._collect_ui_diagnostics(page, waited_s=time.monotonic() - retry_started)
+                    diag = await self._collect_ui_diagnostics(
+                        page,
+                        waited_s=time.monotonic() - retry_started,
+                        host_tags=("bard-mode-switcher",),
+                    )
                     raise GemdelegateError(
                         "GATE_MISMATCH",
                         f"could not locate Gemini model picker{diag}",
@@ -755,7 +785,11 @@ class PlaywrightBackend(GeminiBackend):
                 composer = await self._first_visible(page, self.selectors.composer, timeout_ms=composer_timeout_ms)
                 if composer is None:
                     await self._check_page_state(page, http_statuses)
-                    diag = await self._collect_ui_diagnostics(page, waited_s=time.monotonic() - composer_started)
+                    diag = await self._collect_ui_diagnostics(
+                        page,
+                        waited_s=time.monotonic() - composer_started,
+                        host_tags=("input-area-v2",),
+                    )
                     raise GemdelegateError(
                         "UI_SELECTOR_FAILED",
                         f"prompt composer not found{diag}",
@@ -1042,12 +1076,10 @@ class PlaywrightBackend(GeminiBackend):
                     "RESPONSE_TIMEOUT", f"Gemini response timed out after {timeout_s}s", "increase --timeout"
                 )
             except GemdelegateError as exc:
-                if (
-                    exc.code in {"UI_SELECTOR_FAILED", "GATE_MISMATCH"}
-                    and dump_dom_dir is not None
-                    and page is not None
-                ):
-                    await dump_page_dom(page, dump_dom_dir)
+                if exc.code in {"UI_SELECTOR_FAILED", "GATE_MISMATCH"} and page is not None:
+                    await write_failure_diagnostic(page, error_code=exc.code, error_message=exc.message)
+                    if dump_dom_dir is not None:
+                        await dump_page_dom(page, dump_dom_dir)
                 raise
             finally:
                 if page is not None and resp_handler is not None and hasattr(page, "remove_listener"):

@@ -239,12 +239,51 @@ def _wait_for_other_slots_to_drain(
         time.sleep(0.05)
 
 
-def probe_cdp_ws_url(port: int, timeout_s: float = 1.0) -> str:
+def probe_cdp_version_info(port: int, timeout_s: float = 1.0) -> dict[str, Any]:
     """Query loopback CDP /json/version bypassing any ambient HTTP proxy env vars."""
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     with opener.open(f"http://127.0.0.1:{port}/json/version", timeout=timeout_s) as resp:
         info = json.loads(resp.read().decode("utf-8"))
-        return str(info.get("webSocketDebuggerUrl") or "")
+        return info if isinstance(info, dict) else {}
+
+
+def probe_cdp_ws_url(port: int, timeout_s: float = 1.0) -> str:
+    """Query loopback CDP /json/version bypassing any ambient HTTP proxy env vars."""
+    info = probe_cdp_version_info(port, timeout_s=timeout_s)
+    return str(info.get("webSocketDebuggerUrl") or "")
+
+
+def probe_cdp_browser_version(ws_url: str, timeout_s: float = 1.0) -> str:
+    """Return the Chrome/Chromium version string from loopback CDP /json/version, or ''."""
+    try:
+        parsed = urlparse(ws_url)
+        host = (parsed.hostname or "").lower()
+        port = parsed.port
+    except ValueError:
+        return ""
+    if host not in {"127.0.0.1", "localhost", "::1"} or port is None:
+        return ""
+    try:
+        info = probe_cdp_version_info(port, timeout_s=timeout_s)
+        return str(info.get("Browser") or "")
+    except Exception:
+        return ""
+
+
+def detect_process_ozone_platform(pid: int) -> str:
+    """Inspect Linux /proc/<pid>/cmdline for --ozone-platform; return platform name or ''."""
+    if not sys.platform.startswith("linux") or pid <= 0:
+        return ""
+    try:
+        args = Path(f"/proc/{pid}/cmdline").read_bytes().decode("utf-8", errors="replace").split("\x00")
+    except OSError:
+        return ""
+    for i, arg in enumerate(args):
+        if arg.startswith("--ozone-platform="):
+            return arg.split("=", 1)[1].strip()
+        if arg == "--ozone-platform" and i + 1 < len(args):
+            return args[i + 1].strip()
+    return "default"
 
 
 def is_cdp_endpoint_alive(ws_url: str, timeout_s: float = 1.0) -> bool:

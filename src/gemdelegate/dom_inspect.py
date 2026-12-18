@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import datetime
 import html as html_lib
+import json
 import os
 import re
 import sys
@@ -14,11 +15,13 @@ from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import pydantic
 import tomli_w
 
-from .config import Config, config_path
+from .config import Config, config_path, state_dir
+from .dom_extract import probe_raf_active, read_page_visibility_state
 from .errors import GemdelegateError
 
 IDENTITY_SELECTORS: tuple[str, ...] = (
@@ -589,6 +592,104 @@ async def dump_page_dom(page: Any, directory: Path, prefix: str = "gemini-dom-fa
         print(f"warning: DOM dump failed: {type(exc).__name__}", file=sys.stderr)
         return None
     print(f"sanitized DOM dump written: {path}", file=sys.stderr)
+    return path
+
+
+def _redact_diagnostic_text(raw: str, *, max_len: int = 80) -> str:
+    cleaned = _GOOGLE_ACCOUNT_LABEL_RE.sub("Google Account: [redacted]", raw)
+    cleaned = _EMAIL_RE.sub("[email]", cleaned)
+    return " ".join(cleaned.split())[:max_len]
+
+
+def _redact_diagnostic_url(raw_url: str) -> str:
+    parsed = urlparse(raw_url)
+    if parsed.scheme and parsed.netloc:
+        return f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
+    return parsed.path or raw_url
+
+
+async def write_failure_diagnostic(
+    page: Any,
+    *,
+    error_code: str,
+    error_message: str,
+    directory: Path | None = None,
+    keep_last: int = 10,
+) -> Path | None:
+    """Write a compact, PII-free, ring-buffered JSON failure snapshot; never raises."""
+    try:
+        target_dir = directory or (state_dir() / "diagnostics")
+        _ensure_private_dir(target_dir)
+        vis_state = await read_page_visibility_state(page)
+        raf_active = await probe_raf_active(page, timeout_ms=300)
+        dom_snapshot: dict[str, Any] = {}
+        if hasattr(page, "evaluate"):
+            with contextlib.suppress(Exception):
+                raw_snap = await page.evaluate(
+                    """() => {
+                        const customTags = [...document.querySelectorAll('*')]
+                            .filter(e => e.tagName.includes('-'))
+                            .map(e => e.tagName)
+                            .filter((v, i, a) => a.indexOf(v) === i)
+                            .slice(0, 60);
+                        const ia = document.querySelector('input-area-v2 .input-area');
+                        const buttons = [...document.querySelectorAll('button')]
+                            .filter(b => b.offsetParent !== null)
+                            .map(b => ({
+                                data_test_id: b.getAttribute('data-test-id') || '',
+                                aria_label: b.getAttribute('aria-label') || '',
+                                text: (b.innerText || '').trim().slice(0, 40),
+                            }))
+                            .filter(b => b.data_test_id || b.aria_label || b.text)
+                            .slice(0, 30);
+                        return {
+                            custom_tags: customTags,
+                            input_area_class: ia ? String(ia.className || '') : '',
+                            visible_buttons: buttons,
+                        };
+                    }"""
+                )
+                if isinstance(raw_snap, dict):
+                    dom_snapshot = raw_snap
+        raw_buttons = dom_snapshot.get("visible_buttons")
+        sanitized_buttons: list[dict[str, str]] = []
+        if isinstance(raw_buttons, list):
+            for btn in raw_buttons[:30]:
+                if not isinstance(btn, dict):
+                    continue
+                sanitized_buttons.append(
+                    {
+                        "data_test_id": str(btn.get("data_test_id") or "")[:80],
+                        "aria_label": _redact_diagnostic_text(str(btn.get("aria_label") or ""), max_len=80),
+                        "text": _redact_diagnostic_text(str(btn.get("text") or ""), max_len=40),
+                    }
+                )
+        payload = {
+            "timestamp": datetime.datetime.now(datetime.UTC).isoformat(),
+            "error_code": error_code,
+            "error_message": _redact_diagnostic_text(error_message, max_len=300),
+            "url": _redact_diagnostic_url(str(getattr(page, "url", "") or "")),
+            "visibility_state": vis_state,
+            "raf_active": raf_active,
+            "input_area_class": str(dom_snapshot.get("input_area_class") or "")[:160],
+            "custom_tags": [str(t)[:60] for t in (dom_snapshot.get("custom_tags") or [])[:60]]
+            if isinstance(dom_snapshot.get("custom_tags"), list)
+            else [],
+            "visible_buttons": sanitized_buttons,
+        }
+        stamp = datetime.datetime.now(datetime.UTC).strftime("%Y%m%dT%H%M%S%fZ")
+        path = target_dir / f"diag-{stamp}.json"
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2)
+        if keep_last > 0:
+            existing = sorted(target_dir.glob("diag-*.json"))
+            for stale in existing[:-keep_last]:
+                with contextlib.suppress(OSError):
+                    stale.unlink()
+    except Exception:
+        return None
+    print(f"failure diagnostic written: {path}", file=sys.stderr)
     return path
 
 
