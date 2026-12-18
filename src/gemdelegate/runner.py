@@ -513,6 +513,10 @@ def execute_ask(
                 )
 
     acquired = resolve_and_acquire_profile(cfg, profile_name=profile_name)
+    from .browser_reaper import clear_runner_lease, spawn_idle_reaper, write_runner_lease
+    from .locking import touch_browser_last_used
+
+    write_runner_lease(acquired.profile_dir)
     be: GeminiBackend | None = None
     with _signal_guard():
         try:
@@ -689,9 +693,19 @@ def execute_ask(
                         acceptance_attempts=attempts,
                     )
         finally:
+            clear_runner_lease(acquired.profile_dir)
             acquired.lease.release()
             if be is not None and not cfg.browser.keep_alive:
                 be.shutdown_if_idle(acquired.profile_dir, acquired.profile.max_concurrency)
+            elif cfg.browser.keep_alive:
+                touch_browser_last_used(acquired.profile_dir)
+                spawn_idle_reaper(
+                    acquired.profile_dir,
+                    max_concurrency=acquired.profile.max_concurrency,
+                    idle_stop_s=cfg.browser.idle_stop_s,
+                    watchdog_pct=cfg.browser.idle_cpu_watchdog_pct,
+                    watchdog_s=cfg.browser.idle_cpu_watchdog_s,
+                )
 
 
 def execute_status(
@@ -733,6 +747,18 @@ def execute_status(
             page_load_timeout_s=float(cfg.limits.page_load_timeout_s),
         )
     )
+    if cfg.browser.keep_alive and auth:
+        from .browser_reaper import spawn_idle_reaper
+        from .locking import touch_browser_last_used
+
+        touch_browser_last_used(pdir)
+        spawn_idle_reaper(
+            pdir,
+            max_concurrency=prof.max_concurrency,
+            idle_stop_s=cfg.browser.idle_stop_s,
+            watchdog_pct=cfg.browser.idle_cpu_watchdog_pct,
+            watchdog_s=cfg.browser.idle_cpu_watchdog_s,
+        )
     slots = active_slot_count(pdir, prof.max_concurrency)
     return StatusResult(
         profile=name,

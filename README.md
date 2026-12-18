@@ -23,8 +23,10 @@ gmd ask --repo ~/projects/app 'Explain diff'   # send inline prompt to @Gembridg
 gmd ask --continue --repo ~/projects/app 'Next' # continue last saved chat for (profile, repo)
 gmd ask --prompt-file prompt.txt --output json # read prompt from file, emit JSON (untrusted=true)
 gmd task status --json                         # inspect queued and recent MCP tasks
-gmd browser status --json                      # inspect running long-lived CDP browser processes
+gmd browser status --json                      # inspect running long-lived CDP browser processes (CPU%, idle age)
+gmd browser reap --json                        # safely reap orphaned or idle-expired profile browsers
 gmd browser stop --profile work                # stop long-lived browser for a profile
+gmd browser stop --all                         # stop long-lived browsers for all profiles
 gmd status --json                              # inspect proxy, timezone, auth, and slot status
 ```
 
@@ -33,7 +35,7 @@ gmd status --json                              # inspect proxy, timezone, auth, 
 - `ask` — Send the full prompt inline via Browser UI to `@Gembridge` (with remote GemBridge workspace & batch-mode efficiency rule on initial turns, 1–2s pre-submit delay, 15m sliding inactivity watchdog with DOM tool-activity liveness, `chat_url` reload fallback on timeout/UI error, and `--continue` transient retry) and collect structured completion via `gmd__report_task_done` (or `--allow-dom-fallback` on MCP hub failure). Flags: `--file`/`-f`/`--prompt-file`, `--repo`/`--repo-path`, `--profile`/`-p`, `--model`/`-m`/`--web-model` (accepts comma/pipe-separated candidates and enforces mode/model gates), `--mode` (`task|chat`, default `task`), `--chat-url`, `--continue` (reuse last saved chat per profile and repo), `--headed`/`--headless`, `--allow-dom-fallback`, `--approval-mode` (`always_allow|allow_once|manual`), `--no-nudge`, `--acceptance` (repeatable host command), `--acceptance-retries`, `--acceptance-timeout`, `--stream`, `--dump-dom <dir>` (on `UI_SELECTOR_FAILED`, write sanitized DOM HTML, files `0600`, dir `0700`), `--output`/`-o`, `--json`.
 - `mcp-stdio` — Run the stdlib-only JSON-RPC 2.0 stdio MCP server (`report_task_progress`, `report_task_done`) for `GemBridge` Local MCP Hub.
 - `task` — Inspect and cancel queued MCP tasks (`status [TASK_ID]`, `cancel <TASK_ID> --reason ...`).
-- `browser` — Inspect and stop long-lived profile browser processes (`status`, `stop`).
+- `browser` — Inspect, reap, and stop long-lived profile browser processes (`status`, `reap`, `stop`). Manual fallback to confirm a spinning Chrome PID: `gmd browser status --json` or sample fields 14–15 (`utime+stime`) of `/proc/<pid>/stat`, then run `gmd browser stop --profile <name>` or `gmd browser stop --all`.
 - `login` — Open a standalone headed browser (no CDP flags) to sign in and record the profile identity marker (`--profile`/`-p`, `--expected-email`, `--proxy`, `--timezone`, `--timeout`).
 - `status` — Inspect proxy, timezone, auth, and slot status (`--profile`/`-p`, `--output`/`-o`, `--json`).
 - `inspect-dom` — Read-only selector calibration (headed CDP, 0 prompts): reports configured selectors, matches, ranked semantic candidates, and a proposed `[selectors]` snippet (`--profile`/`-p`, `--json`, `--dump-dom <dir>`, `--write-config` merges into `config.toml` atomically; comments in `config.toml` are not preserved).
@@ -48,7 +50,7 @@ gmd status --json                              # inspect proxy, timezone, auth, 
 Config lives at `GEMDELEGATE_CONFIG_DIR/config.toml` (defaults to platformdirs user config dir):
 
 - `[proxy]` — Proxy URL (`socks5://...`), `timezone`, `timezone_mode`, `expected_country` (2-letter ISO code), `geoip_urls`.
-- `[browser]` — `headed_default = true`, `keep_alive = true`, `webrtc_js_patch = false`.
+- `[browser]` — `headed_default = true`, `keep_alive = true`, `webrtc_js_patch = false`, `idle_stop_s = 300` (`0` disables idle auto-stop), `idle_cpu_watchdog_pct = 80.0`, `idle_cpu_watchdog_s = 90` (stop idle browser if CPU exceeds threshold continuously while `active_slots == 0`). CDP automation passes `--disable-extensions` (standalone `login` keeps extensions enabled).
 - `[pacing]` — Deterministic fixed spacing: `min_delay_s = 5.0`, `daily_cap = 50`, `model_cooldown_s = 0.0`, `wait_for_delay = true` (no random jitter).
 - `[limits]` — `timeout_s = 900` (15m sliding inactivity watchdog), `page_load_timeout_s = 120` (2m Web UI load timeout), `max_task_duration_s = 0` (optional hard ceiling), `transient_retries = 1` (automatic `--continue` retries on transient UI error / inactivity timeout), `lock_wait_s = 180`, `poll_interval_ms = 150`, `settle_ms = 2500`, `login_timeout_s = 600`, `pace_after_click_s = 2.0`, `submit_delay_min_s = 1.0`, `submit_delay_max_s = 2.0`, `default_mode = "task"` (`"task"` | `"chat"`), `typing_mode = "insert"` (`"typed"` is optional, off by default, unverified with no ToS-safety claim, and never used in Developer/MCP mode).
 - `[mcp]` — `enabled = true`, `app_mention = "@Gembridge"`, `gembridge_health_url = "http://127.0.0.1:8787/health"`, `task_ttl_s = 900` (slides on progress/DOM activity), `nudge_enabled = true`, `nudge_wait_s = 30.0`, `acceptance_timeout_s = 120.0`, `acceptance_retries = 1`, `tunnel_url = ""`, `[mcp.workspace_roots]` (`"" = "~/projects"`, `"@dev" = "~/dev"`).

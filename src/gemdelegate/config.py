@@ -84,6 +84,23 @@ class BrowserConfig(pydantic.BaseModel):
     headed_default: bool = True
     keep_alive: bool = True
     webrtc_js_patch: bool = False
+    idle_stop_s: int = 300
+    idle_cpu_watchdog_pct: float = 80.0
+    idle_cpu_watchdog_s: int = 90
+
+    @pydantic.field_validator("idle_stop_s", "idle_cpu_watchdog_s")
+    @classmethod
+    def _non_negative_idle_int(cls, v: int) -> int:
+        if v < 0:
+            raise ValueError("idle browser timeout must be >= 0")
+        return v
+
+    @pydantic.field_validator("idle_cpu_watchdog_pct")
+    @classmethod
+    def _non_negative_watchdog_pct(cls, v: float) -> float:
+        if v < 0:
+            raise ValueError("idle_cpu_watchdog_pct must be >= 0")
+        return v
 
 
 class PacingConfig(pydantic.BaseModel):

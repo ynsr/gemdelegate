@@ -1,8 +1,9 @@
-"""cli_browser.py: `browser` subcommand group (status, stop)."""
+"""cli_browser.py: `browser` subcommand group (status, stop, reap)."""
 
 from __future__ import annotations
 
 import json
+import time
 from typing import Annotated, Any
 
 import typer
@@ -13,11 +14,18 @@ from .browser_cdp import (
     has_stale_launch_flags,
     probe_cdp_endpoint,
 )
+from .browser_reaper import (
+    find_profile_browser_pids,
+    read_proc_table,
+    read_runner_lease,
+    reap_all_profiles,
+    sample_process_tree_cpu_pct,
+)
 from .cli_help import RichHelpGroup
 from .cli_profile import JsonFlag, NoColor, complete_profiles, is_no_color
 from .config import load_config, resolve_profile_dir
 from .errors import GemdelegateError
-from .locking import active_slot_count, read_browser_metadata
+from .locking import active_slot_count, is_pid_alive, read_browser_metadata
 from .output import emit_records
 
 browser_app = typer.Typer(
@@ -50,10 +58,18 @@ def browser_status_cmd(
     else:
         targets = list(cfg.profiles.items())
 
+    proc_table = read_proc_table()
+    now = time.time()
     rows: list[dict[str, Any]] = []
     for name, prof in targets:
         pdir = resolve_profile_dir(name, prof)
         meta = read_browser_metadata(pdir)
+        slots = active_slot_count(pdir, prof.max_concurrency)
+        orphan_pids = find_profile_browser_pids(pdir, proc_table=proc_table)
+        lease = read_runner_lease(pdir)
+        dead_lease = lease is not None and not is_pid_alive(lease.pid)
+        effective_pid = meta.pid if meta is not None else (orphan_pids[0] if orphan_pids else None)
+        orphaned = bool((meta is None and orphan_pids) or (effective_pid is not None and dead_lease and slots == 0))
         cdp_alive, chrome_version = probe_cdp_endpoint(meta.ws_url) if meta is not None else (False, "")
         ozone_platform = detect_process_ozone_platform(meta.pid) if (meta is not None and cdp_alive) else ""
         stale_flags = (
@@ -61,19 +77,32 @@ def browser_status_cmd(
             if meta is not None
             else False
         )
+        idle_age_s = (
+            round(max(0.0, now - meta.last_used_at), 1)
+            if (meta is not None and meta.last_used_at is not None and slots == 0)
+            else None
+        )
+        cpu_pct = (
+            sample_process_tree_cpu_pct(effective_pid, window_s=0.15)
+            if effective_pid is not None and effective_pid in proc_table
+            else None
+        )
         rows.append(
             {
                 "profile": name,
-                "running": meta is not None,
-                "pid": meta.pid if meta is not None else None,
+                "running": effective_pid is not None,
+                "pid": effective_pid,
                 "headed": meta.headed if meta is not None else None,
                 "cdp_alive": cdp_alive,
                 "chrome_version": chrome_version,
                 "ozone_platform": ozone_platform,
                 "stale_flags": stale_flags,
+                "orphaned": orphaned,
+                "idle_age_s": idle_age_s,
+                "cpu_pct": cpu_pct,
                 "proxy_url": meta.proxy_url if meta is not None else "",
                 "timezone": meta.timezone if meta is not None else "",
-                "active_slots": active_slot_count(pdir, prof.max_concurrency),
+                "active_slots": slots,
             }
         )
     if as_json:
@@ -135,3 +164,34 @@ def browser_stop_cmd(
                 print(f"Stopped browser for '{item['profile']}'.")
             else:
                 print(f"Browser for '{item['profile']}' was not running.")
+
+
+@browser_app.command("reap")
+def browser_reap_cmd(
+    profile: Annotated[
+        str | None,
+        typer.Option("--profile", "-p", help="Profile name (omit for all)", autocompletion=complete_profiles),
+    ] = None,
+    force_idle: Annotated[
+        bool,
+        typer.Option("--idle", help="Stop all idle profile browsers even within browser.idle_stop_s"),
+    ] = False,
+    as_json: JsonFlag = False,
+    no_color: NoColor = False,
+) -> None:
+    """Detect and stop orphaned, dead-CDP, or idle-expired profile browsers (safe no-op if active)."""
+    cfg = load_config()
+    if profile is not None and profile not in cfg.profiles:
+        raise GemdelegateError(
+            "PROFILE_NOT_FOUND",
+            f"profile {profile!r} does not exist",
+            "run `gmd profile list` to see available profiles",
+        )
+    results = reap_all_profiles(cfg, profile_name=profile, force_idle=force_idle)
+    rows = [r.to_dict() for r in results]
+    if as_json:
+        print(json.dumps(rows, indent=2))
+    elif not rows:
+        print("No profiles configured.")
+    else:
+        emit_records(rows, "table", no_color=is_no_color())
