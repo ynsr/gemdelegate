@@ -286,6 +286,7 @@ class PlaywrightBackend(GeminiBackend):
         self.submit_delay_max_s = max(self.submit_delay_min_s, float(submit_delay_max_s))
         self._uniform_fn = uniform_fn
         self._sleep_fn = sleep_fn
+        self._last_seen_picker: dict[str, str] | None = None
 
     async def _pre_submit_delay(self) -> None:
         if self.submit_delay_max_s > 0.0:
@@ -414,7 +415,13 @@ class PlaywrightBackend(GeminiBackend):
         if not headed and hasattr(page, "set_viewport_size"):
             with contextlib.suppress(Exception):
                 cur_vp = page.viewport_size if hasattr(page, "viewport_size") else None
-                if not isinstance(cur_vp, dict) or int(cur_vp.get("width", 0)) < 1024:
+                if isinstance(cur_vp, dict):
+                    cur_width = int(cur_vp.get("width", 0))
+                elif hasattr(page, "evaluate"):
+                    cur_width = int(await page.evaluate("() => window.innerWidth || 0") or 0)
+                else:
+                    cur_width = 0
+                if cur_width < 1024:
                     await page.set_viewport_size({"width": 1440, "height": 900})
 
     async def _acquire_page(
@@ -618,7 +625,7 @@ class PlaywrightBackend(GeminiBackend):
         primary = extract_picker_model_label(inner_text, aria_label)
         aria_norm = " ".join(aria_label.split())
         if primary or aria_norm:
-            self._last_seen_picker: dict[str, str] | None = {"inner_text": primary, "aria_label": aria_norm}
+            self._last_seen_picker = {"inner_text": primary, "aria_label": aria_norm}
         labels: list[str] = []
         if primary:
             labels.append(primary)
@@ -787,6 +794,7 @@ class PlaywrightBackend(GeminiBackend):
     ) -> AskResponse:
         from playwright.async_api import async_playwright
 
+        self._last_seen_picker = None
         page = None
         http_statuses: list[tuple[str, int]] = []
         async with async_playwright() as p:
@@ -1171,7 +1179,7 @@ class PlaywrightBackend(GeminiBackend):
                 profile_dir, proxy_url=proxy_url, timezone=timezone, headed=headed,
                 browser_binary=exe, extra_args=extra_args,
                 max_concurrency=max_concurrency, password_store=password_store,
-                profile_name=profile_name,
+                profile_name=profile_name, expected_self_slots=0,
             )
             browser = await p.chromium.connect_over_cdp(meta.ws_url)
             reuse_tab = keep_alive and max_concurrency <= 1

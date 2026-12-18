@@ -165,6 +165,7 @@ def test_live_gemini_ui_smoke_headless() -> None:
                 max_concurrency=prof.max_concurrency,
                 password_store=prof.password_store,
                 profile_name=prof_name,
+                expected_self_slots=0,
             )
             browser = await p.chromium.connect_over_cdp(meta.ws_url)
             page, _ = await be._acquire_page(browser, tz, reuse_tab=False)

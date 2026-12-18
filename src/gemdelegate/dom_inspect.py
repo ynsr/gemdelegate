@@ -605,19 +605,48 @@ def _redact_diagnostic_url(raw_url: str) -> str:
     return _sanitize_url(raw_url, keep_path=True)
 
 
-def _read_stderr_tail(profile_dir: Path | None, *, max_lines: int = 10) -> list[str]:
+def _read_stderr_tail(profile_dir: Path | None, *, max_lines: int = 10, max_bytes: int = 16384) -> list[str]:
     if profile_dir is None:
         return []
     stderr_log = profile_dir / "browser-stderr.log"
     try:
-        raw_lines = [
-            ln.strip()
-            for ln in stderr_log.read_text(encoding="utf-8", errors="replace").splitlines()
-            if ln.strip()
-        ]
+        with stderr_log.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            truncated = size > max_bytes
+            fh.seek(max(0, size - max_bytes))
+            chunk = fh.read().decode("utf-8", errors="replace")
     except OSError:
         return []
+    lines = chunk.splitlines()
+    if truncated and len(lines) > 1:
+        lines = lines[1:]
+    raw_lines = [ln.strip() for ln in lines if ln.strip()]
     return [_redact_diagnostic_text(ln, max_len=160) for ln in raw_lines[-max_lines:]]
+
+
+def _sanitize_extra_value(val: Any, *, max_len: int = 160, depth: int = 0) -> tuple[bool, Any]:
+    if isinstance(val, str):
+        return True, _redact_diagnostic_text(val, max_len=max_len)
+    if isinstance(val, (bool, int, float)) or val is None:
+        return True, val
+    if depth >= 2:
+        return False, None
+    if isinstance(val, dict):
+        cleaned_dict: dict[str, Any] = {}
+        for k, v in val.items():
+            ok, cv = _sanitize_extra_value(v, max_len=120, depth=depth + 1)
+            if ok:
+                cleaned_dict[str(k)] = cv
+        return True, cleaned_dict
+    if isinstance(val, (list, tuple)):
+        cleaned_list: list[Any] = []
+        for item in val[:20]:
+            ok, cv = _sanitize_extra_value(item, max_len=120, depth=depth + 1)
+            if ok:
+                cleaned_list.append(cv)
+        return True, cleaned_list
+    return False, None
 
 
 async def write_failure_diagnostic(
@@ -632,7 +661,7 @@ async def write_failure_diagnostic(
     profile_dir: Path | None = None,
     capture_screenshot: bool = True,
 ) -> Path | None:
-    """Write a compact, PII-free, ring-buffered JSON failure snapshot (and optional PNG); never raises."""
+    """Write a compact, PII-free, ring-buffered JSON failure snapshot (and optional unredacted PNG); never raises."""
     try:
         target_dir = directory or (state_dir() / "diagnostics")
         _ensure_private_dir(target_dir)
@@ -712,10 +741,11 @@ async def write_failure_diagnostic(
         if capture_screenshot and hasattr(page, "screenshot"):
             png_path = target_dir / f"diag-{stamp}.png"
             with contextlib.suppress(Exception):
-                await page.screenshot(path=str(png_path), full_page=False, timeout=5000)
-                if png_path.exists():
-                    with contextlib.suppress(OSError):
-                        os.chmod(png_path, 0o600)
+                png_bytes = await page.screenshot(full_page=False, timeout=5000)
+                if isinstance(png_bytes, (bytes, bytearray)) and png_bytes:
+                    png_fd = os.open(png_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                    with os.fdopen(png_fd, "wb") as png_fh:
+                        png_fh.write(png_bytes)
                     screenshot_path_str = str(png_path)
         payload: dict[str, Any] = {
             "timestamp": datetime.datetime.now(datetime.UTC).isoformat(),
@@ -743,15 +773,9 @@ async def write_failure_diagnostic(
         if extra:
             sanitized_extra: dict[str, Any] = {}
             for key, val in extra.items():
-                if isinstance(val, str):
-                    sanitized_extra[key] = _redact_diagnostic_text(val, max_len=160)
-                elif isinstance(val, dict):
-                    sanitized_extra[key] = {
-                        str(k): _redact_diagnostic_text(str(v), max_len=120) if isinstance(v, str) else v
-                        for k, v in val.items()
-                    }
-                elif isinstance(val, (bool, int, float)) or val is None:
-                    sanitized_extra[key] = val
+                ok, cleaned_val = _sanitize_extra_value(val, max_len=160, depth=0)
+                if ok:
+                    sanitized_extra[key] = cleaned_val
             if sanitized_extra:
                 payload["context"] = sanitized_extra
         path = target_dir / f"diag-{stamp}.json"

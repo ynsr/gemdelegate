@@ -2593,50 +2593,71 @@ def test_ensure_cdp_browser_auto_restarts_idle_stale_and_warns_keyring(
     assert "restarting idle managed Chrome" in err
     assert "DBUS_SESSION_BUS_ADDRESS" in err
 
+    # Non-slot-holding caller (expected_self_slots=0, e.g. `gmd doctor`) must NOT kill an active task's browser
+    write_browser_metadata(
+        pdir,
+        BrowserMetadata(
+            pid=stale_pid,
+            ws_url="ws://127.0.0.1:9222/devtools/browser/1",
+            proxy_url="socks5://127.0.0.1:1080",
+            timezone="UTC",
+            headed=False,
+            launch_flags_hash="",
+        ),
+    )
+    stopped.clear()
+    spawned.clear()
+    meta_busy = ensure_cdp_browser(
+        pdir,
+        proxy_url="socks5://127.0.0.1:1080",
+        timezone="UTC",
+        headed=False,
+        browser_binary="/usr/bin/chrome",
+        extra_args=[],
+        password_store="auto",
+        profile_name="work",
+        expected_self_slots=0,
+    )
+    assert meta_busy.pid == stale_pid
+    assert stopped == []
+    assert spawned == []
 
-def test_acquire_page_enforces_headless_desktop_viewport() -> None:
+
+def test_ensure_headless_desktop_viewport() -> None:
     from gemdelegate.backend import PlaywrightBackend
 
     be = PlaywrightBackend()
 
-    class _FakeCdp:
-        async def send(self, *_args: Any, **_kwargs: Any) -> None:
-            return None
-
-        async def detach(self) -> None:
-            return None
-
     class _FakePage:
-        def __init__(self, width: int) -> None:
+        def __init__(self, viewport_size: dict[str, int] | None, inner_width: int = 800) -> None:
             self.url = "about:blank"
-            self.viewport_size = {"width": width, "height": 600}
+            self.viewport_size = viewport_size
+            self._inner_width = inner_width
             self.set_calls: list[dict[str, int]] = []
 
-        def is_closed(self) -> bool:
-            return False
+        async def evaluate(self, _script: str) -> int:
+            return self._inner_width
 
         async def set_viewport_size(self, size: dict[str, int]) -> None:
             self.set_calls.append(size)
             self.viewport_size = size
 
-    class _FakeCtx:
-        def __init__(self, page: _FakePage) -> None:
-            self.pages = [page]
-
-        async def new_cdp_session(self, _page: Any) -> _FakeCdp:
-            return _FakeCdp()
-
-    class _FakeBrowser:
-        def __init__(self, page: _FakePage) -> None:
-            self.contexts = [_FakeCtx(page)]
-
-    narrow = _FakePage(800)
+    narrow = _FakePage({"width": 800, "height": 600})
     asyncio.run(be._ensure_headless_desktop_viewport(narrow, headed=False))
     assert narrow.set_calls == [{"width": 1440, "height": 900}]
 
-    headed_narrow = _FakePage(800)
+    headed_narrow = _FakePage({"width": 800, "height": 600})
     asyncio.run(be._ensure_headless_desktop_viewport(headed_narrow, headed=True))
     assert headed_narrow.set_calls == []
+
+    # CDP-connected pages have viewport_size=None; respect custom --window-size when innerWidth >= 1024
+    cdp_wide = _FakePage(None, inner_width=1280)
+    asyncio.run(be._ensure_headless_desktop_viewport(cdp_wide, headed=False))
+    assert cdp_wide.set_calls == []
+
+    cdp_narrow = _FakePage(None, inner_width=800)
+    asyncio.run(be._ensure_headless_desktop_viewport(cdp_narrow, headed=False))
+    assert cdp_narrow.set_calls == [{"width": 1440, "height": 900}]
 
 
 def test_write_failure_diagnostic_enriches_viewport_probes_stderr_and_screenshot(tmp_path: Path) -> None:
@@ -2688,8 +2709,8 @@ def test_write_failure_diagnostic_enriches_viewport_probes_stderr_and_screenshot
         def locator(self, sel: str) -> _FakeLoc:
             return _FakeLoc(1, True) if "mode" in sel else _FakeLoc(0, False)
 
-        async def screenshot(self, *, path: str, full_page: bool = False, timeout: int = 5000) -> None:
-            Path(path).write_bytes(b"\x89PNG\r\n\x1a\n")
+        async def screenshot(self, *, full_page: bool = False, timeout: int = 5000) -> bytes:
+            return b"\x89PNG\r\n\x1a\n"
 
     diag_dir = tmp_path / "diag"
     out = asyncio.run(
@@ -2706,6 +2727,8 @@ def test_write_failure_diagnostic_enriches_viewport_probes_stderr_and_screenshot
                 "last_seen_picker": {
                     "inner_text": "GeminiNeon",
                     "aria_label": "Open mode picker, currently Gemini Neon",
+                    "bad_obj": object(),
+                    "nested_pii": ["secret@example.com"],
                 },
             },
         )
@@ -2724,7 +2747,10 @@ def test_write_failure_diagnostic_enriches_viewport_probes_stderr_and_screenshot
         "count": 1,
         "visible": True,
     }
-    assert any("user@example.com" not in ln for ln in data["browser_stderr_tail"])
+    assert len(data["browser_stderr_tail"]) == 2
+    assert all("user@example.com" not in ln for ln in data["browser_stderr_tail"])
     assert data["screenshot_path"].endswith(".png") and Path(data["screenshot_path"]).exists()
     assert data["context"]["headed"] is False
     assert data["context"]["last_seen_picker"]["inner_text"] == "GeminiNeon"
+    assert "bad_obj" not in data["context"]["last_seen_picker"]
+    assert data["context"]["last_seen_picker"]["nested_pii"] == ["[email]"]

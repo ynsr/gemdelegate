@@ -492,6 +492,7 @@ def ensure_cdp_browser(
     drain_timeout_s: float = 10.0,
     password_store: str = "basic",
     profile_name: str = "",
+    expected_self_slots: int = 1,
 ) -> BrowserMetadata:
     redacted_proxy = redact_proxy_url(proxy_url)
     display_name = profile_name or profile_dir.name
@@ -506,7 +507,7 @@ def ensure_cdp_browser(
         ):
             if has_stale_launch_flags(meta, extra_args=extra_args, password_store=password_store):
                 other_slots = active_slot_count(profile_dir, max_concurrency)
-                if other_slots <= 1 and meta.pid != os.getpid():
+                if other_slots <= expected_self_slots and meta.pid != os.getpid():
                     print(
                         f"notice: restarting idle managed Chrome for {display_name!r} (pid={meta.pid}) "
                         "to apply updated launch flags",
@@ -528,7 +529,7 @@ def ensure_cdp_browser(
             _wait_for_other_slots_to_drain(
                 profile_dir,
                 max_concurrency,
-                expected_self_slots=1,
+                expected_self_slots=expected_self_slots,
                 timeout_s=drain_timeout_s,
             )
             stop_browser_process(meta.pid)
