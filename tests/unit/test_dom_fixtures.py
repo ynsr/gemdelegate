@@ -1025,9 +1025,9 @@ def test_ensure_ui_mode_recovers_from_raf_stall_and_dom_replacement() -> None:
 
 @pytest.mark.parametrize(
     ("page_load_timeout_s", "expected_ms"),
-    [(5.0, 10000), (20.0, 20000), (120.0, 30000)],
+    [(0.5, 1000), (5.0, 5000), (20.0, 20000), (120.0, 120000)],
 )
-def test_playwright_backend_composer_timeout_clamping(
+def test_playwright_backend_composer_timeout_uses_page_load_budget(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     page_load_timeout_s: float,
@@ -1120,4 +1120,5 @@ def test_playwright_backend_composer_timeout_clamping(
             )
         )
     assert exc_info.value.code == "UI_SELECTOR_FAILED"
-    assert recorded_timeouts == [expected_ms]
+    assert len(recorded_timeouts) == 1
+    assert expected_ms - 1000 <= recorded_timeouts[0] <= expected_ms

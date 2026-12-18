@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import time
 from collections.abc import Callable, Coroutine
 from pathlib import Path
 from typing import Any
@@ -123,6 +124,7 @@ async def browse_and_inspect(
                     resp_handler = _on_response
                     page.on("response", _on_response)
 
+                inspect_deadline = time.monotonic() + max(1.0, cfg.limits.page_load_timeout_s)
                 await page.goto(
                     GEMINI_APP_URL,
                     wait_until="domcontentloaded",
@@ -133,10 +135,14 @@ async def browse_and_inspect(
                     page,
                     profile_dir,
                     cfg.forbidden_emails_sha256,
-                    timeout_s=min(15.0, max(5.0, cfg.limits.page_load_timeout_s / 4.0)),
+                    timeout_s=max(1.0, inspect_deadline - time.monotonic()),
                     http_statuses=http_statuses,
                 )
-                await be._first_visible(page, be.selectors.composer, timeout_ms=10000)
+                await be._first_visible(
+                    page,
+                    be.selectors.composer,
+                    timeout_ms=max(1000, int(max(0.0, inspect_deadline - time.monotonic()) * 1000)),
+                )
                 await be._check_page_state(page, http_statuses)
                 authenticated = True
                 return await build_report(page, configured_selectors(be), profile=profile_name)

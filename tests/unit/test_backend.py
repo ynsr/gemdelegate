@@ -3258,3 +3258,321 @@ def test_ask_warmup_exhaustion_bare_timeout_and_non_goto_isolation(
             )
         )
     assert goto_timeouts == []
+
+
+def test_ask_warmup_hydration_steps_honor_full_page_load_timeout_budget(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import sys
+    import types
+
+    import gemdelegate.backend as backend_mod
+    from gemdelegate.backend import PlaywrightBackend
+    from gemdelegate.browser_cdp import BrowserMetadata
+    from gemdelegate.dom_extract import ensure_ui_mode
+
+    # 1. ensure_ui_mode honors toggle_timeout_ms only for required Task mode (Chat/optional stays 2000ms)
+    seen_mode_timeouts: list[int] = []
+
+    async def _rec_first_visible(_page: Any, _sels: tuple[str, ...], timeout_ms: int = 3000) -> Any:
+        seen_mode_timeouts.append(timeout_ms)
+        return None
+
+    with pytest.raises(GemdelegateError) as exc_task:
+        asyncio.run(
+            ensure_ui_mode(
+                object(),
+                "task",
+                task_selectors=("btn-task",),
+                chat_selectors=("btn-chat",),
+                first_visible=_rec_first_visible,
+                required=True,
+                toggle_timeout_ms=118_000,
+            )
+        )
+    assert exc_task.value.code == "GATE_MISMATCH"
+    assert seen_mode_timeouts == [118_000]
+
+    seen_mode_timeouts.clear()
+    assert (
+        asyncio.run(
+            ensure_ui_mode(
+                object(),
+                "chat",
+                task_selectors=("btn-task",),
+                chat_selectors=("btn-chat",),
+                first_visible=_rec_first_visible,
+                required=True,
+                toggle_timeout_ms=118_000,
+            )
+        )
+        is True
+    )
+    assert seen_mode_timeouts == [2000, 1000]
+
+    seen_mode_timeouts.clear()
+    assert (
+        asyncio.run(
+            ensure_ui_mode(
+                object(),
+                "task",
+                task_selectors=("btn-task",),
+                chat_selectors=("btn-chat",),
+                first_visible=_rec_first_visible,
+                required=False,
+                toggle_timeout_ms=118_000,
+            )
+        )
+        is False
+    )
+    assert seen_mode_timeouts == [2000]
+
+    # 2. PlaywrightBackend.ask passes full remaining page_load_timeout_s (120s) to all hydration waits
+    responses: list[str] = []
+
+    class _FakeRespLoc:
+        def __init__(self, items: list[str]) -> None:
+            self._items = items
+
+        async def count(self) -> int:
+            return len(self._items)
+
+        def nth(self, idx: int) -> Any:
+            text = self._items[idx]
+
+            class _Item:
+                async def inner_text(self) -> str:
+                    return text
+
+            return _Item()
+
+    class _FakeComposer:
+        async def click(self) -> None:
+            return None
+
+        async def fill(self, _text: str) -> None:
+            return None
+
+        async def press(self, _key: str) -> None:
+            responses.append("Done")
+
+    class _FakePage:
+        url = "https://gemini.google.com/app"
+
+        async def goto(self, _url: str, **_kw: object) -> None:
+            return None
+
+        def locator(self, sel: str) -> Any:
+            if "message-content" in sel or "model-response" in sel:
+                return _FakeRespLoc(responses)
+            return _FakeRespLoc([])
+
+        async def close(self) -> None:
+            return None
+
+    class _FakeBrowser:
+        async def close(self) -> None:
+            return None
+
+    class _FakeChromium:
+        executable_path = "/fake/chrome"
+
+        async def connect_over_cdp(self, _ws: str) -> _FakeBrowser:
+            return _FakeBrowser()
+
+    class _FakePW:
+        chromium = _FakeChromium()
+
+        async def __aenter__(self) -> _FakePW:
+            return self
+
+        async def __aexit__(self, *_a: object) -> None:
+            return None
+
+    fake_mod = types.ModuleType("playwright.async_api")
+    fake_mod.async_playwright = lambda: _FakePW()  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "playwright.async_api", fake_mod)
+    monkeypatch.setattr(
+        backend_mod,
+        "ensure_cdp_browser",
+        lambda *_a, **_kw: BrowserMetadata(
+            pid=1, ws_url="ws://127.0.0.1:9222/1", proxy_url="socks5://127.0.0.1:1", timezone="UTC"
+        ),
+    )
+
+    recorded: dict[str, float] = {}
+    composer = _FakeComposer()
+    fake_page = _FakePage()
+
+    async def _fast_sleep(_d: float) -> None:
+        return None
+
+    be = PlaywrightBackend(sleep_fn=_fast_sleep, warmup_reloads=2, warmup_backoff_s=0.0)
+
+    async def _acq(*_a: object, **_kw: object) -> tuple[Any, bool]:
+        return fake_page, False
+
+    async def _noop(*_a: object, **_kw: object) -> None:
+        return None
+
+    async def _wait_ident(*_a: object, **kw: object) -> str:
+        recorded["identity_s"] = float(kw["timeout_s"])  # type: ignore[arg-type]
+        return "side@example.com"
+
+    async def _fv(_page: Any, sels: tuple[str, ...], timeout_ms: int = 3000) -> Any:
+        if sels == be.selectors.composer and "composer_ms" not in recorded:
+            recorded["composer_ms"] = float(timeout_ms)
+            return composer
+        if sels == be.selectors.composer:
+            return composer
+        return None
+
+    async def _ensure_mode(*_a: object, **kw: object) -> bool:
+        recorded["toggle_ms"] = float(kw["toggle_timeout_ms"])  # type: ignore[arg-type]
+        return True
+
+    async def _sel_model(*_a: object, **kw: object) -> None:
+        recorded["model_ms"] = float(kw["picker_timeout_ms"])  # type: ignore[arg-type]
+
+    async def _sel_thinking(*_a: object, **kw: object) -> None:
+        recorded["thinking_ms"] = float(kw["picker_timeout_ms"])  # type: ignore[arg-type]
+
+    async def _any_vis(_page: Any, _sels: tuple[str, ...]) -> bool:
+        return False
+
+    monkeypatch.setattr(be, "_acquire_page", _acq)
+    monkeypatch.setattr(be, "_check_page_state", _noop)
+    monkeypatch.setattr(be, "_wait_for_page_identity", _wait_ident)
+    monkeypatch.setattr(be, "_handle_known_or_unknown_dialogs", _noop)
+    monkeypatch.setattr(be, "_first_visible", _fv)
+    monkeypatch.setattr(be, "_any_visible_now", _any_vis)
+    monkeypatch.setattr(be, "_select_model", _sel_model)
+    monkeypatch.setattr(backend_mod, "ensure_ui_mode", _ensure_mode)
+    monkeypatch.setattr(backend_mod, "select_thinking_level", _sel_thinking)
+
+    ans = asyncio.run(
+        be.ask(
+            prompt="hello",
+            profile_dir=tmp_path,
+            proxy_url="socks5://127.0.0.1:1",
+            timezone="UTC",
+            model="Pro",
+            thinking_level="medium",
+            chat_url=None,
+            timeout_s=5.0,
+            poll_interval_ms=5,
+            settle_ms=0,
+            headed=True,
+            max_concurrency=1,
+            page_load_timeout_s=120.0,
+        )
+    )
+    assert ans.response == "Done"
+    assert 115.0 <= recorded["identity_s"] <= 120.0
+    assert 115_000 <= recorded["composer_ms"] <= 120_000
+    assert 115_000 <= recorded["toggle_ms"] <= 120_000
+    assert 115_000 <= recorded["model_ms"] <= 120_000
+    assert 115_000 <= recorded["thinking_ms"] <= 120_000
+
+
+def test_ask_warmup_does_not_reload_after_exhausting_page_load_timeout(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import sys
+    import types
+
+    import gemdelegate.backend as backend_mod
+    from gemdelegate.backend import PlaywrightBackend
+    from gemdelegate.browser_cdp import BrowserMetadata
+
+    clock = [1000.0]
+    monkeypatch.setattr(backend_mod.time, "monotonic", lambda: clock[0])
+
+    goto_calls: list[str] = []
+
+    class _FakePage:
+        url = "https://gemini.google.com/app"
+
+        async def goto(self, url: str, **_kw: object) -> None:
+            goto_calls.append(url)
+
+        async def close(self) -> None:
+            return None
+
+    class _FakeBrowser:
+        async def close(self) -> None:
+            return None
+
+    class _FakeChromium:
+        executable_path = "/fake/chrome"
+
+        async def connect_over_cdp(self, _ws: str) -> _FakeBrowser:
+            return _FakeBrowser()
+
+    class _FakePW:
+        chromium = _FakeChromium()
+
+        async def __aenter__(self) -> _FakePW:
+            return self
+
+        async def __aexit__(self, *_a: object) -> None:
+            return None
+
+    fake_mod = types.ModuleType("playwright.async_api")
+    fake_mod.async_playwright = lambda: _FakePW()  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "playwright.async_api", fake_mod)
+    monkeypatch.setattr(
+        backend_mod,
+        "ensure_cdp_browser",
+        lambda *_a, **_kw: BrowserMetadata(
+            pid=1, ws_url="ws://127.0.0.1:9222/1", proxy_url="socks5://127.0.0.1:1", timezone="UTC"
+        ),
+    )
+
+    be = PlaywrightBackend(warmup_reloads=2, warmup_backoff_s=0.0)
+    fake_page = _FakePage()
+    mode_calls = 0
+
+    async def _acq(*_a: object, **_kw: object) -> tuple[Any, bool]:
+        return fake_page, False
+
+    async def _noop(*_a: object, **_kw: object) -> str:
+        return "side@example.com"
+
+    async def _fv(_page: Any, sels: tuple[str, ...], timeout_ms: int = 3000) -> Any:
+        return object() if sels == be.selectors.composer else None
+
+    async def _slow_missing_toggle(*_a: object, **kw: object) -> bool:
+        nonlocal mode_calls
+        mode_calls += 1
+        assert kw["toggle_timeout_ms"] == 120_000
+        clock[0] += 120.0
+        raise GemdelegateError("GATE_MISMATCH", "could not locate Gemini Task mode toggle", "verify Task mode")
+
+    monkeypatch.setattr(be, "_acquire_page", _acq)
+    monkeypatch.setattr(be, "_check_page_state", _noop)
+    monkeypatch.setattr(be, "_wait_for_page_identity", _noop)
+    monkeypatch.setattr(be, "_handle_known_or_unknown_dialogs", _noop)
+    monkeypatch.setattr(be, "_first_visible", _fv)
+    monkeypatch.setattr(backend_mod, "ensure_ui_mode", _slow_missing_toggle)
+
+    with pytest.raises(GemdelegateError) as exc_info:
+        asyncio.run(
+            be.ask(
+                prompt="hello",
+                profile_dir=tmp_path,
+                proxy_url="socks5://127.0.0.1:1",
+                timezone="UTC",
+                model=None,
+                chat_url=None,
+                timeout_s=5.0,
+                poll_interval_ms=5,
+                settle_ms=0,
+                headed=True,
+                max_concurrency=1,
+                page_load_timeout_s=120.0,
+            )
+        )
+    assert exc_info.value.code == "GATE_MISMATCH"
+    assert mode_calls == 1
+    assert goto_calls == []

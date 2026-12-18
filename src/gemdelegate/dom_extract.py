@@ -552,6 +552,7 @@ async def ensure_ui_mode(
     pace_after_click_s: float = 0.0,
     sleep_fn: Any = None,
     click_timeout_ms: int = 5000,
+    toggle_timeout_ms: int | None = None,
 ) -> bool:
     """Ensure Gemini Web is in the requested UI mode ('task' or 'chat'); fail closed when required."""
     import asyncio
@@ -565,7 +566,11 @@ async def ensure_ui_mode(
     label = "Chat" if target_is_chat else "Task"
     config_key = "selectors.chat_mode_button" if target_is_chat else "selectors.task_mode_button"
 
-    btn = await first_visible(page, selectors, timeout_ms=15000 if (required and not target_is_chat) else 2000)
+    if required and not target_is_chat:
+        lookup_timeout_ms = max(1000, int(toggle_timeout_ms)) if toggle_timeout_ms is not None else 15000
+    else:
+        lookup_timeout_ms = 2000
+    btn = await first_visible(page, selectors, timeout_ms=lookup_timeout_ms)
     if btn is None:
         if target_is_chat:
             # Accounts without the Task/Chat segmented toggle are already in Chat mode.
@@ -673,6 +678,7 @@ async def ensure_task_mode(
     pace_after_click_s: float = 0.0,
     sleep_fn: Any = None,
     click_timeout_ms: int = 5000,
+    toggle_timeout_ms: int | None = None,
 ) -> bool:
     """Ensure Gemini Web is in Task mode (not Chat mode) before sending a prompt; fail closed when required."""
     return await ensure_ui_mode(
@@ -687,4 +693,5 @@ async def ensure_task_mode(
         pace_after_click_s=pace_after_click_s,
         sleep_fn=sleep_fn,
         click_timeout_ms=click_timeout_ms,
+        toggle_timeout_ms=toggle_timeout_ms,
     )

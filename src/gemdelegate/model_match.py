@@ -232,12 +232,13 @@ async def select_thinking_level(
     is_option_enabled: Any,
     verify_timeout_s: float = 2.0,
     verify_poll_s: float = 0.05,
+    picker_timeout_ms: int = 5000,
 ) -> None:
     """Select Paid Chat thinking level (Low/Medium/High) via the mode picker submenu."""
     target = thinking_level.strip().lower()
     if not target:
         return
-    btn = await first_visible(page, picker_selectors, timeout_ms=5000)
+    btn = await first_visible(page, picker_selectors, timeout_ms=max(1000, int(picker_timeout_ms)))
     if btn is None:
         raise GemdelegateError(
             "GATE_MISMATCH",

@@ -744,7 +744,13 @@ class PlaywrightBackend(GeminiBackend):
         return labels[0] if labels else ""
 
     async def _select_model(
-        self, page: Any, model: str, *, verify_timeout_s: float = 2.0, verify_poll_s: float = 0.05
+        self,
+        page: Any,
+        model: str,
+        *,
+        verify_timeout_s: float = 2.0,
+        verify_poll_s: float = 0.05,
+        picker_timeout_ms: int = 10000,
     ) -> None:
         self._last_seen_picker = None
         candidates = parse_model_candidates(model)
@@ -763,7 +769,9 @@ class PlaywrightBackend(GeminiBackend):
             )
 
         picker_started = time.monotonic()
-        btn = await self._first_visible(page, self.selectors.model_picker_button, timeout_ms=10000)
+        btn = await self._first_visible(
+            page, self.selectors.model_picker_button, timeout_ms=max(1000, int(picker_timeout_ms))
+        )
         if btn is None:
             raise await _missing_picker_error(picker_started)
         current_labels = await self._read_picker_labels(btn)
@@ -932,14 +940,19 @@ class PlaywrightBackend(GeminiBackend):
                 initial_page_url = str(getattr(page, "url", "")).rstrip("/")
                 max_warmup_reloads = self.warmup_reloads
                 warmup_deadline = time.monotonic() + max(1.0, page_load_timeout_s)
-                identity_timeout_s = min(15.0, max(5.0, page_load_timeout_s / 4.0))
                 composer: Any = None
+
+                def _remaining_warmup_s() -> float:
+                    return max(1.0, warmup_deadline - time.monotonic())
+
+                def _remaining_warmup_ms() -> int:
+                    return max(1000, int(max(0.0, warmup_deadline - time.monotonic()) * 1000))
 
                 for warmup_attempt in range(max_warmup_reloads + 1):
                     try:
                         if warmup_attempt > 0:
                             http_statuses.clear()
-                        remaining_budget_s = max(1.0, warmup_deadline - time.monotonic())
+                        remaining_budget_s = _remaining_warmup_s()
                         goto_timeout_s = page_load_timeout_s if warmup_attempt == 0 else min(
                             page_load_timeout_s, remaining_budget_s
                         )
@@ -955,29 +968,18 @@ class PlaywrightBackend(GeminiBackend):
                                     raise _TransientGotoRetry(goto_exc) from goto_exc
                                 raise
                         await self._check_page_state(page, http_statuses)
-                        attempt_identity_timeout_s = (
-                            identity_timeout_s
-                            if warmup_attempt == 0
-                            else min(identity_timeout_s, max(1.0, warmup_deadline - time.monotonic()))
-                        )
                         await self._wait_for_page_identity(
                             page,
                             profile_dir,
                             forbidden_emails_sha256,
-                            timeout_s=attempt_identity_timeout_s,
+                            timeout_s=_remaining_warmup_s(),
                             http_statuses=http_statuses,
                         )
                         await self._handle_known_or_unknown_dialogs(page)
 
                         composer_started = time.monotonic()
-                        base_composer_ms = min(30000, max(10000, int(page_load_timeout_s * 1000)))
-                        composer_timeout_ms = (
-                            base_composer_ms
-                            if warmup_attempt == 0
-                            else min(base_composer_ms, max(1000, int((warmup_deadline - time.monotonic()) * 1000)))
-                        )
                         composer = await self._first_visible(
-                            page, self.selectors.composer, timeout_ms=composer_timeout_ms
+                            page, self.selectors.composer, timeout_ms=_remaining_warmup_ms()
                         )
                         if composer is None:
                             await self._check_page_state(page, http_statuses)
@@ -1001,10 +1003,13 @@ class PlaywrightBackend(GeminiBackend):
                             required=chat_url is None and not is_continuation,
                             pace_after_click_s=self.pace_after_click_s,
                             sleep_fn=self._sleep_fn,
+                            toggle_timeout_ms=_remaining_warmup_ms(),
                         )
                         composer = await self._first_visible(page, self.selectors.composer, timeout_ms=5000) or composer
                         if model is not None:
-                            await self._select_model(page, model)
+                            await self._select_model(
+                                page, model, picker_timeout_ms=_remaining_warmup_ms()
+                            )
                         if thinking_level is not None:
                             await select_thinking_level(
                                 page,
@@ -1015,6 +1020,7 @@ class PlaywrightBackend(GeminiBackend):
                                 first_visible=self._first_visible,
                                 click_and_pace=self._click_and_pace,
                                 is_option_enabled=self._is_option_enabled,
+                                picker_timeout_ms=_remaining_warmup_ms(),
                             )
                         break
                     except GemdelegateError as exc:
