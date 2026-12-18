@@ -139,7 +139,13 @@ def compute_launch_flags_hash(
     password_store: str = "basic",
     headed: bool = True,
 ) -> str:
-    """Return a short deterministic digest of the non-ephemeral CDP Chrome launch flags."""
+    """Return a short deterministic digest of the non-ephemeral CDP Chrome launch flags.
+
+    On Linux Wayland, includes ``--ozone-platform=x11`` when ambient GUI display env vars
+    (``WAYLAND_DISPLAY`` / ``XDG_SESSION_TYPE=wayland`` + ``DISPLAY``) are present; status
+    probes run from non-GUI shells without those env vars may therefore report stale flags
+    for a running XWayland browser.
+    """
     base = [a for a in BASE_LAUNCH_ARGS if password_store == "basic" or not a.startswith("--password-store=")]
     ozone = _wayland_x11_fallback_args(extra_args=extra_args, headed=headed)
     flags = [*base, *_CDP_BACKGROUND_ARGS, *ozone, *(extra_args or ())]
@@ -253,21 +259,29 @@ def probe_cdp_ws_url(port: int, timeout_s: float = 1.0) -> str:
     return str(info.get("webSocketDebuggerUrl") or "")
 
 
-def probe_cdp_browser_version(ws_url: str, timeout_s: float = 1.0) -> str:
-    """Return the Chrome/Chromium version string from loopback CDP /json/version, or ''."""
+def probe_cdp_endpoint(ws_url: str, timeout_s: float = 1.0) -> tuple[bool, str]:
+    """Query loopback CDP /json/version once; return (cdp_alive, browser_version)."""
     try:
         parsed = urlparse(ws_url)
         host = (parsed.hostname or "").lower()
         port = parsed.port
     except ValueError:
-        return ""
+        return False, ""
     if host not in {"127.0.0.1", "localhost", "::1"} or port is None:
-        return ""
+        return False, ""
     try:
         info = probe_cdp_version_info(port, timeout_s=timeout_s)
-        return str(info.get("Browser") or "")
     except Exception:
-        return ""
+        return False, ""
+    alive = bool(info.get("webSocketDebuggerUrl"))
+    version = str(info.get("Browser") or "") if alive else ""
+    return alive, version
+
+
+def probe_cdp_browser_version(ws_url: str, timeout_s: float = 1.0) -> str:
+    """Return the Chrome/Chromium version string from loopback CDP /json/version, or ''."""
+    _, version = probe_cdp_endpoint(ws_url, timeout_s=timeout_s)
+    return version
 
 
 def detect_process_ozone_platform(pid: int) -> str:
@@ -275,14 +289,41 @@ def detect_process_ozone_platform(pid: int) -> str:
     if not sys.platform.startswith("linux") or pid <= 0:
         return ""
     try:
-        args = Path(f"/proc/{pid}/cmdline").read_bytes().decode("utf-8", errors="replace").split("\x00")
+        args = [
+            a
+            for a in Path(f"/proc/{pid}/cmdline").read_bytes().decode("utf-8", errors="replace").split("\x00")
+            if a
+        ]
     except OSError:
         return ""
-    for i, arg in enumerate(args):
+    platform = ""
+    hint = ""
+    i = 0
+    while i < len(args):
+        arg = args[i]
         if arg.startswith("--ozone-platform="):
-            return arg.split("=", 1)[1].strip()
-        if arg == "--ozone-platform" and i + 1 < len(args):
-            return args[i + 1].strip()
+            val = arg.split("=", 1)[1].strip()
+            if val:
+                platform = val
+        elif arg == "--ozone-platform" and i + 1 < len(args):
+            val = args[i + 1].strip()
+            if val and not val.startswith("-"):
+                platform = val
+                i += 1
+        elif arg.startswith("--ozone-platform-hint="):
+            val = arg.split("=", 1)[1].strip()
+            if val:
+                hint = val
+        elif arg == "--ozone-platform-hint" and i + 1 < len(args):
+            val = args[i + 1].strip()
+            if val and not val.startswith("-"):
+                hint = val
+                i += 1
+        i += 1
+    if platform:
+        return platform
+    if hint:
+        return f"hint:{hint}"
     return "default"
 
 

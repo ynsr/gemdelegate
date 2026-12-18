@@ -250,7 +250,7 @@ def test_ask_headed_headless_flag_and_browser_commands(monkeypatch, tmp_path):
         ),
     )
 
-    monkeypatch.setattr(cli_browser_mod, "is_cdp_endpoint_alive", lambda ws: True)
+    monkeypatch.setattr(cli_browser_mod, "probe_cdp_endpoint", lambda ws: (True, "Chrome/159.0.0.0"))
     res_status = runner.invoke(app, ["browser", "status", "--json"])
     assert res_status.exit_code == 0
     st_rows = {r["profile"]: r for r in json.loads(res_status.stdout)}

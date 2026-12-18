@@ -15,7 +15,6 @@ from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
 
 import pydantic
 import tomli_w
@@ -597,15 +596,13 @@ async def dump_page_dom(page: Any, directory: Path, prefix: str = "gemini-dom-fa
 
 def _redact_diagnostic_text(raw: str, *, max_len: int = 80) -> str:
     cleaned = _GOOGLE_ACCOUNT_LABEL_RE.sub("Google Account: [redacted]", raw)
-    cleaned = _EMAIL_RE.sub("[email]", cleaned)
+    cleaned = _redact(cleaned)
+    cleaned = _LOCALE_ACCOUNT_LABEL_RE.sub(r"\1", cleaned)
     return " ".join(cleaned.split())[:max_len]
 
 
 def _redact_diagnostic_url(raw_url: str) -> str:
-    parsed = urlparse(raw_url)
-    if parsed.scheme and parsed.netloc:
-        return f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
-    return parsed.path or raw_url
+    return _sanitize_url(raw_url, keep_path=True)
 
 
 async def write_failure_diagnostic(

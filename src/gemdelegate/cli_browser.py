@@ -11,8 +11,7 @@ from .browser_cdp import (
     close_profile_browser,
     detect_process_ozone_platform,
     has_stale_launch_flags,
-    is_cdp_endpoint_alive,
-    probe_cdp_browser_version,
+    probe_cdp_endpoint,
 )
 from .cli_help import RichHelpGroup
 from .cli_profile import JsonFlag, NoColor, complete_profiles, is_no_color
@@ -55,9 +54,8 @@ def browser_status_cmd(
     for name, prof in targets:
         pdir = resolve_profile_dir(name, prof)
         meta = read_browser_metadata(pdir)
-        cdp_alive = is_cdp_endpoint_alive(meta.ws_url) if meta is not None else False
-        chrome_version = probe_cdp_browser_version(meta.ws_url) if (meta is not None and cdp_alive) else ""
-        ozone_platform = detect_process_ozone_platform(meta.pid) if meta is not None else ""
+        cdp_alive, chrome_version = probe_cdp_endpoint(meta.ws_url) if meta is not None else (False, "")
+        ozone_platform = detect_process_ozone_platform(meta.pid) if (meta is not None and cdp_alive) else ""
         stale_flags = (
             has_stale_launch_flags(meta, extra_args=prof.extra_args, password_store=prof.password_store)
             if meta is not None

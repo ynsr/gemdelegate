@@ -2341,3 +2341,156 @@ def test_select_model_missing_picker_includes_ui_diagnostics(monkeypatch, tmp_pa
     assert payload["url"] == "https://gemini.google.com/app"
     assert "jane@example.com" not in json.dumps(payload)
     assert payload["custom_tags"] == ["INPUT-AREA-V2", "CHAT-SPARK-TOGGLE"]
+
+
+def test_probe_cdp_endpoint_and_detect_ozone_platform(monkeypatch, tmp_path: Path) -> None:
+    from gemdelegate.browser_cdp import (
+        detect_process_ozone_platform,
+        probe_cdp_browser_version,
+        probe_cdp_endpoint,
+    )
+
+    calls: list[int] = []
+
+    def _fake_version_info(port: int, timeout_s: float = 1.0) -> dict[str, Any]:
+        calls.append(port)
+        return {
+            "webSocketDebuggerUrl": f"ws://127.0.0.1:{port}/devtools/browser/abc",
+            "Browser": "Chrome/159.0.0.0",
+        }
+
+    monkeypatch.setattr("gemdelegate.browser_cdp.probe_cdp_version_info", _fake_version_info)
+    alive, version = probe_cdp_endpoint("ws://127.0.0.1:9222/devtools/browser/abc")
+    assert (alive, version) == (True, "Chrome/159.0.0.0")
+    assert probe_cdp_browser_version("ws://localhost:9222/devtools/browser/abc") == "Chrome/159.0.0.0"
+    assert calls == [9222, 9222]
+
+    # Non-loopback, missing port, or malformed URLs are rejected without network calls.
+    assert probe_cdp_endpoint("ws://example.com:9222/devtools/browser/abc") == (False, "")
+    assert probe_cdp_endpoint("ws://127.0.0.1/devtools/browser/abc") == (False, "")
+    assert probe_cdp_endpoint("http://[::1:9222") == (False, "")
+
+    def _boom(_port: int, timeout_s: float = 1.0) -> dict[str, Any]:
+        raise OSError("connection refused")
+
+    monkeypatch.setattr("gemdelegate.browser_cdp.probe_cdp_version_info", _boom)
+    assert probe_cdp_endpoint("ws://127.0.0.1:9222/devtools/browser/abc") == (False, "")
+
+    # detect_process_ozone_platform parses equals/space forms, last-flag-wins, hints, and trailing NULs.
+    cmdline_file = tmp_path / "cmdline"
+    real_path = Path
+
+    def _fake_path(arg: str) -> Path:
+        if arg == "/proc/4242/cmdline":
+            return cmdline_file
+        return real_path(arg)
+
+    monkeypatch.setattr("gemdelegate.browser_cdp.sys.platform", "linux")
+    monkeypatch.setattr("gemdelegate.browser_cdp.Path", _fake_path)
+
+    cmdline_file.write_bytes(b"/usr/bin/chrome\x00--ozone-platform=wayland\x00--ozone-platform=x11\x00")
+    assert detect_process_ozone_platform(4242) == "x11"
+
+    cmdline_file.write_bytes(b"/usr/bin/chrome\x00--ozone-platform\x00wayland\x00")
+    assert detect_process_ozone_platform(4242) == "wayland"
+
+    cmdline_file.write_bytes(b"/usr/bin/chrome\x00--ozone-platform-hint=auto\x00")
+    assert detect_process_ozone_platform(4242) == "hint:auto"
+
+    cmdline_file.write_bytes(b"/usr/bin/chrome\x00--ozone-platform\x00")
+    assert detect_process_ozone_platform(4242) == "default"
+
+    cmdline_file.write_bytes(b"/usr/bin/chrome\x00--no-first-run\x00")
+    assert detect_process_ozone_platform(4242) == "default"
+
+    cmdline_file.unlink()
+    assert detect_process_ozone_platform(4242) == ""
+    assert detect_process_ozone_platform(0) == ""
+
+    monkeypatch.setattr("gemdelegate.browser_cdp.sys.platform", "darwin")
+    assert detect_process_ozone_platform(4242) == ""
+
+
+def test_browser_status_json_includes_runtime_info_and_guards_dead_cdp(monkeypatch, make_profile) -> None:
+    import json
+    import os
+
+    from typer.testing import CliRunner
+
+    from gemdelegate.cli import app
+    from gemdelegate.locking import BrowserMetadata, write_browser_metadata
+
+    _, pdir = make_profile("work")
+    pdir.mkdir(parents=True, exist_ok=True)
+    os.chmod(pdir, 0o700)
+    write_browser_metadata(
+        pdir,
+        BrowserMetadata(
+            pid=os.getpid(),
+            ws_url="ws://127.0.0.1:9222/devtools/browser/1",
+            proxy_url="socks5://localhost:20170",
+            timezone="UTC",
+            headed=True,
+            launch_flags_hash="abc",
+        ),
+    )
+
+    probe_calls = 0
+
+    def _alive_probe(_ws: str) -> tuple[bool, str]:
+        nonlocal probe_calls
+        probe_calls += 1
+        return True, "Chrome/159.0.0.0"
+
+    monkeypatch.setattr("gemdelegate.cli_browser.probe_cdp_endpoint", _alive_probe)
+    monkeypatch.setattr("gemdelegate.cli_browser.detect_process_ozone_platform", lambda _pid: "x11")
+
+    runner = CliRunner()
+    res = runner.invoke(app, ["browser", "status", "--json"])
+    assert res.exit_code == 0, res.output
+    rows = json.loads(res.output)
+    assert probe_calls == 1
+    assert rows[0]["cdp_alive"] is True
+    assert rows[0]["chrome_version"] == "Chrome/159.0.0.0"
+    assert rows[0]["ozone_platform"] == "x11"
+
+    # When CDP is not alive, ozone_platform must not inspect a potentially reused PID.
+    ozone_called = False
+
+    def _unexpected_ozone(_pid: int) -> str:
+        nonlocal ozone_called
+        ozone_called = True
+        return "default"
+
+    monkeypatch.setattr("gemdelegate.cli_browser.probe_cdp_endpoint", lambda _ws: (False, ""))
+    monkeypatch.setattr("gemdelegate.cli_browser.detect_process_ozone_platform", _unexpected_ozone)
+
+    res_dead = runner.invoke(app, ["browser", "status", "--json"])
+    assert res_dead.exit_code == 0, res_dead.output
+    rows_dead = json.loads(res_dead.output)
+    assert ozone_called is False
+    assert rows_dead[0]["cdp_alive"] is False
+    assert rows_dead[0]["chrome_version"] == ""
+    assert rows_dead[0]["ozone_platform"] == ""
+
+
+def test_diagnostic_redaction_and_raf_timeout_guard() -> None:
+    from gemdelegate.dom_extract import probe_raf_active
+    from gemdelegate.dom_inspect import _redact_diagnostic_text, _redact_diagnostic_url
+
+    assert "Jean Dupont" not in _redact_diagnostic_text("Compte Google: Jean Dupont (jean@example.com)")
+    assert "secret_token" not in _redact_diagnostic_text("Authorization: Bearer secret_token")
+    redacted_url = _redact_diagnostic_url(
+        "https://alice:pw123@gemini.google.com/app/tok_1234567890abcdef1234567890abcdef?k=v"
+    )
+    assert "alice" not in redacted_url
+    assert "pw123" not in redacted_url
+    assert "k=v" not in redacted_url
+    assert "tok_1234567890abcdef1234567890abcdef" not in redacted_url
+
+    class _HungPage:
+        async def evaluate(self, _script: str) -> Any:
+            await asyncio.sleep(5.0)
+            return True
+
+    assert asyncio.run(probe_raf_active(_HungPage(), timeout_ms=50)) is None

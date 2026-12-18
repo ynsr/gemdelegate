@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import hashlib
 import re
@@ -400,7 +401,7 @@ async def probe_raf_active(page: Any, *, timeout_ms: int = 300) -> bool | None:
         f" }})"
     )
     with contextlib.suppress(Exception):
-        res = await page.evaluate(script)
+        res = await asyncio.wait_for(page.evaluate(script), timeout=(wait_ms + 500) / 1000.0)
         if isinstance(res, bool):
             return res
     return None

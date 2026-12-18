@@ -604,19 +604,22 @@ class PlaywrightBackend(GeminiBackend):
         candidates = parse_model_candidates(model)
         if not candidates:
             return
-        picker_started = time.monotonic()
-        btn = await self._first_visible(page, self.selectors.model_picker_button, timeout_ms=5000)
-        if btn is None:
+        async def _missing_picker_error(started: float) -> GemdelegateError:
             diag = await self._collect_ui_diagnostics(
                 page,
-                waited_s=time.monotonic() - picker_started,
+                waited_s=time.monotonic() - started,
                 host_tags=("bard-mode-switcher",),
             )
-            raise GemdelegateError(
+            return GemdelegateError(
                 "GATE_MISMATCH",
                 f"could not locate Gemini model picker{diag}",
                 "check selectors config or run `gmd browser stop` if Chrome was occluded on Wayland",
             )
+
+        picker_started = time.monotonic()
+        btn = await self._first_visible(page, self.selectors.model_picker_button, timeout_ms=5000)
+        if btn is None:
+            raise await _missing_picker_error(picker_started)
         current_label = await self._read_picker_label(btn)
         if current_label and match_model_candidate([candidates[0]], [(current_label, True)]) is not None:
             return
@@ -650,16 +653,7 @@ class PlaywrightBackend(GeminiBackend):
                 retry_started = time.monotonic()
                 btn = await self._first_visible(page, self.selectors.model_picker_button, timeout_ms=5000)
                 if btn is None:
-                    diag = await self._collect_ui_diagnostics(
-                        page,
-                        waited_s=time.monotonic() - retry_started,
-                        host_tags=("bard-mode-switcher",),
-                    )
-                    raise GemdelegateError(
-                        "GATE_MISMATCH",
-                        f"could not locate Gemini model picker{diag}",
-                        "check selectors config or run `gmd browser stop` if Chrome was occluded on Wayland",
-                    )
+                    raise await _missing_picker_error(retry_started)
             await self._click_and_pace(btn)
             first_opt = await self._first_visible(page, self.selectors.model_option, timeout_ms=3000)
             if first_opt is None and await try_js_click_if_actionable(btn, timeout_ms=3000):
