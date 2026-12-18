@@ -18,7 +18,7 @@ import pytest
 from gemdelegate.backend import GEMINI_APP_URL, PlaywrightBackend
 from gemdelegate.browser_cdp import has_stale_launch_flags, is_cdp_endpoint_alive
 from gemdelegate.config import ProfileConfig, load_config, resolve_profile_dir
-from gemdelegate.dom_extract import ensure_ui_mode
+from gemdelegate.dom_extract import ensure_ui_mode, probe_raf_active
 from gemdelegate.locking import read_browser_metadata
 
 
@@ -73,6 +73,11 @@ def test_live_gemini_ui_smoke() -> None:
                     await page.bring_to_front()
                 await page.goto(GEMINI_APP_URL, wait_until="domcontentloaded", timeout=30000)
                 await be._check_page_state(page)
+                raf_active = await probe_raf_active(page, timeout_ms=500)
+                assert raf_active is not False, (
+                    "requestAnimationFrame is stalled (0 fps); on Wayland, run `gmd browser stop` "
+                    "so Chrome restarts with XWayland (--ozone-platform=x11)"
+                )
                 composer = await be._first_visible(page, be.selectors.composer, timeout_ms=30000)
                 composer_s = time.monotonic() - t0
                 assert composer is not None, f"prompt composer did not hydrate within 30s (url={page.url})"
@@ -88,6 +93,13 @@ def test_live_gemini_ui_smoke() -> None:
                 assert task_ok is True
                 task_s = time.monotonic() - t0
 
+                picker = await be._first_visible(page, be.selectors.model_picker_button, timeout_ms=5000)
+                picker_s = time.monotonic() - t0
+                assert picker is not None, (
+                    f"model picker did not hydrate within 5s after Task toggle (url={page.url}); "
+                    "on Wayland, run `gmd browser stop` so Chrome restarts with XWayland (--ozone-platform=x11)"
+                )
+
                 chat_ok = await ensure_ui_mode(
                     page,
                     "chat",
@@ -99,8 +111,8 @@ def test_live_gemini_ui_smoke() -> None:
                 assert chat_ok is True
                 total_s = time.monotonic() - t0
                 print(
-                    f"\n[live-smoke] profile={prof_name!r} composer={composer_s:.2f}s "
-                    f"task_toggle={task_s:.2f}s chat_toggle={total_s:.2f}s stale_flags={stale}"
+                    f"\n[live-smoke] profile={prof_name!r} raf={raf_active} composer={composer_s:.2f}s "
+                    f"task_toggle={task_s:.2f}s picker={picker_s:.2f}s chat_toggle={total_s:.2f}s stale_flags={stale}"
                 )
             finally:
                 with contextlib.suppress(Exception):

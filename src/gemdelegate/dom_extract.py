@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import hashlib
 import re
@@ -385,6 +386,48 @@ async def read_page_visibility_state(page: Any) -> str:
             if isinstance(vis_state, str) and vis_state:
                 return vis_state
     return ""
+
+
+async def probe_raf_active(page: Any, *, timeout_ms: int = 300) -> bool | None:
+    """Return True if requestAnimationFrame fires within timeout_ms, False if stalled, None if unavailable."""
+    if not hasattr(page, "evaluate"):
+        return None
+    wait_ms = max(50, int(timeout_ms))
+    script = (
+        f"() => new Promise(resolve => {{"
+        f" if (typeof requestAnimationFrame !== 'function') {{ resolve(null); return; }}"
+        f" const t = setTimeout(() => resolve(false), {wait_ms});"
+        f" requestAnimationFrame(() => {{ clearTimeout(t); resolve(true); }});"
+        f" }})"
+    )
+    with contextlib.suppress(Exception):
+        res = await asyncio.wait_for(page.evaluate(script), timeout=(wait_ms + 500) / 1000.0)
+        if isinstance(res, bool):
+            return res
+    return None
+
+
+async def read_ui_host_state(page: Any, host_tags: tuple[str, ...]) -> dict[str, Any]:
+    """Check whether expected Angular host custom elements are mounted in the DOM."""
+    if not host_tags or not hasattr(page, "evaluate"):
+        return {}
+    safe_tags = [t for t in host_tags if re.fullmatch(r"[A-Za-z0-9_-]+", t)]
+    if not safe_tags:
+        return {}
+    tags_js = ", ".join(f'"{t}"' for t in safe_tags)
+    script = (
+        f"() => {{"
+        f" const hosts = {{}};"
+        f" for (const tag of [{tags_js}]) {{ hosts[tag] = !!document.querySelector(tag); }}"
+        f" const ia = document.querySelector('input-area-v2 .input-area');"
+        f" return {{ hosts, input_area_ready: ia ? ia.classList.contains('children-ready') : null }};"
+        f" }}"
+    )
+    with contextlib.suppress(Exception):
+        res = await page.evaluate(script)
+        if isinstance(res, dict):
+            return res
+    return {}
 
 
 async def prepare_composer_prompt(
