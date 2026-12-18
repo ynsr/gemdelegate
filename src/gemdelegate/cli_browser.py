@@ -32,7 +32,7 @@ browser_app = typer.Typer(
     cls=RichHelpGroup,
     no_args_is_help=True,
     context_settings={"help_option_names": ["-h", "--help"]},
-    help="Inspect and stop long-lived profile browser processes.",
+    help="Inspect, reap, and stop long-lived profile browser processes.",
 )
 
 

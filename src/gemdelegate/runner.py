@@ -693,7 +693,7 @@ def execute_ask(
                         acceptance_attempts=attempts,
                     )
         finally:
-            clear_runner_lease(acquired.profile_dir)
+            clear_runner_lease(acquired.profile_dir, pid=os.getpid())
             acquired.lease.release()
             if be is not None and not cfg.browser.keep_alive:
                 be.shutdown_if_idle(acquired.profile_dir, acquired.profile.max_concurrency)

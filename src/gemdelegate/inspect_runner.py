@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 from collections.abc import Callable, Coroutine
 from pathlib import Path
 from typing import Any
@@ -140,13 +141,10 @@ async def browse_and_inspect(
                 if page is not None and not reuse_tab:
                     with contextlib.suppress(Exception):
                         await page.close()
-                elif page is not None and reuse_tab:
-                    with contextlib.suppress(Exception):
-                        await page.goto("about:blank", wait_until="domcontentloaded", timeout=3000)
                 with contextlib.suppress(Exception):
                     await browser.close()
     finally:
-        clear_runner_lease(profile_dir)
+        clear_runner_lease(profile_dir, pid=os.getpid())
         lease.release()
         if browser_touched and (not cfg.browser.keep_alive or not authenticated):
             be.shutdown_if_idle(profile_dir, prof.max_concurrency)

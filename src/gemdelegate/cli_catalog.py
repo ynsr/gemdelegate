@@ -138,7 +138,7 @@ def register_cli_help_catalog() -> None:
                 examples=("gmd setup", "gmd setup --json"),
             ),
             "profile": HelpMeta(summary="Manage browser profiles.", panel="Management"),
-            "browser": HelpMeta(summary="Inspect and stop long-lived profile browsers.", panel="Management"),
+            "browser": HelpMeta(summary="Inspect, reap, and stop long-lived profile browsers.", panel="Management"),
             "task": HelpMeta(summary="Inspect and cancel queued MCP tasks.", panel="Management"),
             "completions": HelpMeta(summary="Generate shell completion scripts.", panel="Management"),
             "profile list": HelpMeta(

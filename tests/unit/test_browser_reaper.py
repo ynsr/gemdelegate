@@ -441,3 +441,143 @@ def test_cli_browser_reap_status_help_and_doctor_check(monkeypatch: pytest.Monke
     sub_names = {s["name"] for s in help_data.get("subcommands", [])}
     assert {"browser status", "browser stop", "browser reap"}.issubset(sub_names)
     assert resolve_profile_dir("work", cfg.profiles["work"]) == pdir
+
+
+def test_clear_runner_lease_respects_pid_ownership(tmp_path: Path) -> None:
+    pdir = _make_profile_dir(tmp_path, "multi")
+    write_runner_lease(pdir, pid=22222, task_id="t2", now=1000.0)
+    # A different PID must not clobber the active owner's lease.
+    clear_runner_lease(pdir, pid=11111)
+    lease = read_runner_lease(pdir)
+    assert lease is not None
+    assert lease.pid == 22222
+    # Matching PID clears it.
+    clear_runner_lease(pdir, pid=22222)
+    assert read_runner_lease(pdir) is None
+
+
+def test_reap_toctou_skips_when_slot_acquired_during_cdp_probe(tmp_path: Path) -> None:
+    pdir = _make_profile_dir(tmp_path, "racy")
+    write_browser_metadata(
+        pdir,
+        BrowserMetadata(
+            pid=os.getpid(),
+            ws_url="ws://127.0.0.1:9222/devtools/browser/racy",
+            proxy_url="socks5://127.0.0.1:20170",
+            timezone="America/New_York",
+            headed=False,
+            last_used_at=1.0,
+        ),
+    )
+    acquired_slots = []
+    stopped: list[int] = []
+
+    def _racy_probe(_ws: str) -> tuple[bool, str]:
+        slot = try_acquire_slot(pdir, 1)
+        assert slot is not None
+        acquired_slots.append(slot)
+        return True, "Chrome/159"
+
+    try:
+        res = reap_profile_browser(
+            "racy",
+            pdir,
+            max_concurrency=1,
+            force_idle=True,
+            proc_table={},
+            cdp_probe=_racy_probe,
+            stop_fn=lambda pid: stopped.append(pid),
+            emit_stderr=False,
+        )
+    finally:
+        for slot in acquired_slots:
+            slot.release()
+
+    assert res.action == "skipped_active"
+    assert res.reason == "active_slots"
+    assert stopped == []
+
+
+def test_idle_reaper_skips_when_shutdown_declines_or_lock_held(tmp_path: Path) -> None:
+    pdir = _make_profile_dir(tmp_path, "locked")
+    write_browser_metadata(
+        pdir,
+        BrowserMetadata(
+            pid=os.getpid(),
+            ws_url="ws://127.0.0.1:9222/devtools/browser/locked",
+            proxy_url="socks5://127.0.0.1:20170",
+            timezone="America/New_York",
+            headed=False,
+            last_used_at=1000.0,
+        ),
+    )
+    wall = [2000.0]
+    mono = [0.0]
+
+    def _sleep(dt: float) -> None:
+        wall[0] += dt
+        mono[0] += dt
+
+    with browser_lock(pdir):
+        outcome_locked = run_idle_reaper_loop(
+            pdir,
+            max_concurrency=1,
+            idle_stop_s=30,
+            watchdog_pct=0.0,
+            poll_interval_s=10.0,
+            clock=lambda: mono[0],
+            now_fn=lambda: wall[0],
+            sleep=_sleep,
+            pid_alive=lambda pid: pid == os.getpid(),
+            shutdown_fn=lambda _d, _mc: True,
+            max_ticks=3,
+        )
+    assert outcome_locked == "max_ticks"
+
+    # If shutdown_fn returns False (raced with a new slot), reaper continues rather than returning idle_stopped.
+    outcome_raced = run_idle_reaper_loop(
+        pdir,
+        max_concurrency=1,
+        idle_stop_s=30,
+        watchdog_pct=0.0,
+        poll_interval_s=10.0,
+        clock=lambda: mono[0],
+        now_fn=lambda: wall[0],
+        sleep=_sleep,
+        pid_alive=lambda pid: pid == os.getpid(),
+        shutdown_fn=lambda _d, _mc: False,
+        max_ticks=3,
+    )
+    assert outcome_raced == "max_ticks"
+
+
+def test_reap_all_profiles_deduplicates_symlinked_profile_dirs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    data_root = tmp_path / "data"
+    real_pdir = data_root / "profiles" / "work"
+    ensure_profile_dir(real_pdir)
+    sym_pdir = tmp_path / "work-link"
+    sym_pdir.symlink_to(real_pdir)
+    monkeypatch.setenv("GEMDELEGATE_DATA_DIR", str(data_root))
+
+    cfg = Config(profiles={"work": ProfileConfig(type="paid", user_data_dir=str(sym_pdir))})
+    table = {
+        77777: ProcEntry(
+            77777,
+            1,
+            100,
+            ("/opt/google/chrome/chrome", f"--user-data-dir={real_pdir}"),
+        )
+    }
+    stopped: list[int] = []
+    results = reap_all_profiles(
+        cfg,
+        proc_table=table,
+        pid_alive=lambda p: p == 77777 and p not in stopped,
+        stop_fn=lambda p: stopped.append(p),
+        emit_stderr=False,
+    )
+    assert len(results) == 1
+    assert results[0].profile == "work"
+    assert results[0].action == "stopped"

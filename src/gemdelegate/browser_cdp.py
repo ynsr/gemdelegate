@@ -673,7 +673,7 @@ def close_profile_browser(profile_dir: Path) -> None:
             (profile_dir / ".runner-lease.json").unlink()
 
 
-def shutdown_idle_browser(profile_dir: Path, max_concurrency: int) -> None:
+def shutdown_idle_browser(profile_dir: Path, max_concurrency: int) -> bool:
     with browser_lock(profile_dir):
         if active_slot_count(profile_dir, max_concurrency) == 0:
             meta = read_browser_metadata(profile_dir)
@@ -687,3 +687,5 @@ def shutdown_idle_browser(profile_dir: Path, max_concurrency: int) -> None:
                 (profile_dir / "DevToolsActivePort").unlink()
             with contextlib.suppress(OSError):
                 (profile_dir / ".runner-lease.json").unlink()
+            return True
+    return False

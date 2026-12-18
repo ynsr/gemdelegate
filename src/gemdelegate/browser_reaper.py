@@ -64,7 +64,6 @@ class ReapResult:
     action: ReapAction
     reason: str
     idle_age_s: float | None = None
-    cpu_pct: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -73,7 +72,6 @@ class ReapResult:
             "action": self.action,
             "reason": self.reason,
             "idle_age_s": round(self.idle_age_s, 1) if self.idle_age_s is not None else None,
-            "cpu_pct": round(self.cpu_pct, 1) if self.cpu_pct is not None else None,
         }
 
 
@@ -135,7 +133,11 @@ def read_runner_lease(profile_dir: Path) -> RunnerLease | None:
         return None
 
 
-def clear_runner_lease(profile_dir: Path) -> None:
+def clear_runner_lease(profile_dir: Path, *, pid: int | None = None) -> None:
+    if pid is not None:
+        lease = read_runner_lease(profile_dir)
+        if lease is None or lease.pid != pid:
+            return
     with contextlib.suppress(OSError):
         _runner_lease_path(profile_dir).unlink()
 
@@ -385,9 +387,37 @@ def reap_profile_browser(
             idle_age_s=idle_age_s,
         )
 
-    for pid in target_pids:
-        stop_fn(pid)
-    _cleanup_profile_browser_files(profile_dir)
+    lock: FileLock | None = None
+    if profile_dir.exists():
+        lock = FileLock(str(profile_dir / ".browser.lock"), timeout=0)
+        try:
+            lock.acquire()
+        except Timeout:
+            return ReapResult(
+                profile=profile_name,
+                pid=None,
+                action="skipped_active",
+                reason="browser_lock_held",
+            )
+    try:
+        if active_slot_count(profile_dir, max_concurrency) > 0:
+            return ReapResult(profile=profile_name, pid=None, action="skipped_active", reason="active_slots")
+        if has_live_runner_lease(profile_dir, pid_alive=pid_alive):
+            live_lease = read_runner_lease(profile_dir)
+            live_pid = live_lease.pid if live_lease is not None else "?"
+            return ReapResult(
+                profile=profile_name,
+                pid=None,
+                action="skipped_active",
+                reason=f"live_runner_lease(pid={live_pid})",
+            )
+        for pid in target_pids:
+            stop_fn(pid)
+        _cleanup_profile_browser_files(profile_dir)
+    finally:
+        if lock is not None:
+            with contextlib.suppress(Exception):
+                lock.release()
     _append_reaper_log(profile_dir, f"reaped profile={profile_name} pids={target_pids} reason={reason}", now=now)
     if emit_stderr:
         print(
@@ -401,6 +431,13 @@ def reap_profile_browser(
         reason=reason,
         idle_age_s=idle_age_s,
     )
+
+
+def _norm_dir(path: Path) -> Path:
+    try:
+        return path.resolve()
+    except OSError:
+        return path
 
 
 def reap_all_profiles(
@@ -427,7 +464,7 @@ def reap_all_profiles(
 
     for name, prof in targets:
         pdir = resolve_profile_dir(name, prof)
-        seen_dirs.add(pdir)
+        seen_dirs.add(_norm_dir(pdir))
         results.append(
             reap_profile_browser(
                 name,
@@ -448,7 +485,7 @@ def reap_all_profiles(
         profiles_root = data_dir() / "profiles"
         if profiles_root.is_dir():
             for child in sorted(profiles_root.iterdir()):
-                if not child.is_dir() or child in seen_dirs:
+                if not child.is_dir() or _norm_dir(child) in seen_dirs:
                     continue
                 if find_profile_browser_pids(child, proc_table=table):
                     results.append(
@@ -482,7 +519,7 @@ def run_idle_reaper_loop(
     sleep: Callable[[float], None] = time.sleep,
     proc_reader: Callable[[], Mapping[int, ProcEntry]] = read_proc_table,
     pid_alive: Callable[[int], bool] = is_pid_alive,
-    shutdown_fn: Callable[[Path, int], None] = shutdown_idle_browser,
+    shutdown_fn: Callable[[Path, int], Any] = shutdown_idle_browser,
     clk_tck: int | None = None,
     max_ticks: int | None = None,
 ) -> ReaperOutcome:
@@ -509,8 +546,10 @@ def run_idle_reaper_loop(
             if meta is None or not pid_alive(meta.pid):
                 return "browser_exited"
 
-            busy = active_slot_count(profile_dir, max_concurrency) > 0 or has_live_runner_lease(
-                profile_dir, pid_alive=pid_alive
+            busy = (
+                active_slot_count(profile_dir, max_concurrency) > 0
+                or is_browser_lock_held(profile_dir)
+                or has_live_runner_lease(profile_dir, pid_alive=pid_alive)
             )
             now_mono = clock()
             now_wall = now_fn()
@@ -530,16 +569,22 @@ def run_idle_reaper_loop(
                 idle_since = meta.last_used_at
 
             if idle_stop_s > 0 and (now_wall - idle_since) >= idle_stop_s:
-                if active_slot_count(profile_dir, max_concurrency) == 0 and not has_live_runner_lease(
-                    profile_dir, pid_alive=pid_alive
+                if (
+                    active_slot_count(profile_dir, max_concurrency) == 0
+                    and not is_browser_lock_held(profile_dir)
+                    and not has_live_runner_lease(profile_dir, pid_alive=pid_alive)
                 ):
+                    stopped = shutdown_fn(profile_dir, max_concurrency)
+                    if stopped is False:
+                        idle_since = None
+                        high_cpu_since = None
+                        sleep(poll_interval_s)
+                        continue
                     _append_reaper_log(
                         profile_dir,
                         f"idle_stop pid={meta.pid} idle_s={int(now_wall - idle_since)} threshold_s={idle_stop_s}",
                         now=now_wall,
                     )
-                    shutdown_fn(profile_dir, max_concurrency)
-                    clear_runner_lease(profile_dir)
                     return "idle_stopped"
 
             if watchdog_pct > 0 and watchdog_s > 0:
@@ -554,9 +599,17 @@ def run_idle_reaper_loop(
                                 if high_cpu_since is None:
                                     high_cpu_since = now_mono
                                 elif (now_mono - high_cpu_since) >= watchdog_s:
-                                    if active_slot_count(
-                                        profile_dir, max_concurrency
-                                    ) == 0 and not has_live_runner_lease(profile_dir, pid_alive=pid_alive):
+                                    if (
+                                        active_slot_count(profile_dir, max_concurrency) == 0
+                                        and not is_browser_lock_held(profile_dir)
+                                        and not has_live_runner_lease(profile_dir, pid_alive=pid_alive)
+                                    ):
+                                        stopped = shutdown_fn(profile_dir, max_concurrency)
+                                        if stopped is False:
+                                            idle_since = None
+                                            high_cpu_since = None
+                                            sleep(poll_interval_s)
+                                            continue
                                         sustained = int(now_mono - high_cpu_since)
                                         _append_reaper_log(
                                             profile_dir,
@@ -564,8 +617,6 @@ def run_idle_reaper_loop(
                                             f"threshold_pct={watchdog_pct:.1f} sustained_s={sustained}",
                                             now=now_wall,
                                         )
-                                        shutdown_fn(profile_dir, max_concurrency)
-                                        clear_runner_lease(profile_dir)
                                         return "cpu_watchdog_stopped"
                             else:
                                 high_cpu_since = None
