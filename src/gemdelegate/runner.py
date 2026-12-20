@@ -28,8 +28,9 @@ from .locking import active_slot_count
 from .model_match import DEFAULT_FALLBACK_MODEL, DEFAULT_FREE_MODEL, DEFAULT_PAID_CHAT_MODEL, excerpt_text
 from .pacing import enforce_pacing
 from .pool import AcquiredProfile, resolve_and_acquire_profile, resolve_profile_for_status
-from .prompt import prepare_prompt
+from .prompt import format_dom_prompt, prepare_prompt
 from .proxy import redact_proxy_url, resolve_proxy_url, verify_proxy_running
+from .retry_context import DEFAULT_CONTINUE_PROMPT, sanitize_continue_prompt
 from .safety import HALT_ERROR_CODES, halt_profile
 from .session import ChatSession, is_continuable_chat_url, load_session, save_session
 from .task_queue import (
@@ -607,6 +608,9 @@ def execute_ask(
             transient_attempt = 0
             turn_raw_prompt = prepared.raw_prompt
             turn_dom_prompt = prepared.final_prompt
+            if is_continuation:
+                turn_raw_prompt = sanitize_continue_prompt(turn_raw_prompt)
+                turn_dom_prompt = format_dom_prompt(turn_raw_prompt, prepared.repo_path)
             turn_url = effective_chat_url
             turn_is_cont = is_continuation
             turn_include_mention = include_mention
@@ -643,7 +647,7 @@ def execute_ask(
                     turn_url = resume_url
                     turn_is_cont = True
                     turn_include_mention = False
-                    turn_raw_prompt = "Continue the previous task from where it stopped."
+                    turn_raw_prompt = DEFAULT_CONTINUE_PROMPT
                     turn_dom_prompt = turn_raw_prompt
 
             if not acceptance or result.status != "ok":
