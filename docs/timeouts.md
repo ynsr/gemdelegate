@@ -8,7 +8,7 @@ These values live in `config.toml` (some can also be overridden per invocation v
 
 | Setting / CLI Flag | Default | Source | Plain-Language Description |
 | :--- | :--- | :--- | :--- |
-| `[limits].timeout_s` / `gmd ask --timeout` | `7200s` (2h) | `config.py:130`, `cli.py:181`, `backend.py:1067` | Sliding inactivity watchdog while waiting for Gemini to finish a task. Resets whenever new response text, streaming/busy state, DOM activity, an approval card, or an MCP progress report arrives. |
+| `[limits].timeout_s` / `gmd ask --timeout` | `7200s` (2h) | `config.py:130`, `cli.py:181`, `backend.py:1067` | Sliding inactivity watchdog while waiting for Gemini to finish a task. Resets whenever new response text, DOM activity fingerprint changes, an approval card, or an MCP progress report arrives (and on the first post-nudge busy tick). A stuck `busy`/stop indicator without progress still times out after `timeout_s`, while keeping the MCP task TTL alive via `on_dom_activity()`. |
 | `[limits].page_load_timeout_s` | `120s` (2m) | `config.py:131`, `backend.py:944`, `inspect_runner.py:127` | Maximum time allowed for `gemini.google.com` page navigation (`page.goto`) and the overall pre-submit warm-up budget (identity, composer, Task mode toggle, model picker, and thinking-level hydration waits, plus any fast-failing reloads). |
 | `[limits].max_task_duration_s` | `0s` (disabled) | `config.py:132`, `backend.py:1066` | Optional hard wall-clock ceiling for a single `ask` turn, regardless of ongoing activity. `0` disables the hard cap. |
 | `[limits].lock_wait_s` | `180s` (3m) | `config.py:133`, `pool.py:61`, `locking.py:81` | Maximum time `gmd ask` waits to acquire a concurrency slot on a busy profile before failing with `PROFILE_BUSY`. |

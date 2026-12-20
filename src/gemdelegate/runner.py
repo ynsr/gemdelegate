@@ -192,6 +192,7 @@ def _run_turn(
     warn_workspace: bool = False,
     attempt: int = 0,
     captured_chat_url: list[str] | None = None,
+    captured_task_id: list[str] | None = None,
     resume_task_id: str | None = None,
 ) -> AskResult:
     """Execute one Gemini turn (MCP task enqueue/poll/nudge or DOM fallback) with halt & partial-stream handling."""
@@ -219,28 +220,50 @@ def _run_turn(
         repo_p = Path(ctx.repo_path) if ctx.repo_path else None
         if resume_task_id:
             reopened = reopen_task(resume_task_id, ttl_s=ctx.task_ttl_s)
-            if reopened is not None:
-                task = reopened
-                if reopened.status == "reported":
-                    rep = read_task_report(reopened.task_id)
-                    if rep is not None:
-                        elapsed_ms = int((time.monotonic() - ctx.t0) * 1000)
-                        effective_url = turn_chat_url or fallback_chat_url
-                        return AskResult(
-                            response=rep.summary,
-                            model=ctx.model,
-                            profile=ctx.acquired.name,
-                            profile_type=ctx.acquired.profile.type,
-                            chat_url=effective_url,
-                            repo_path=ctx.repo_path,
-                            elapsed_ms=elapsed_ms,
-                            completed_at=_utc_iso(),
-                            outcome=rep.outcome,
-                            task_id=reopened.task_id,
-                            summary=rep.summary,
-                            changed_files=tuple(rep.changed_files),
-                            commands_run=tuple(rep.commands_run),
+            if reopened is None:
+                print(
+                    f"warning: task '{resume_task_id}' could not be reopened; creating a new task",
+                    file=sys.stderr,
+                )
+            elif reopened.status == "reported":
+                rep = read_task_report(reopened.task_id)
+                if rep is not None:
+                    elapsed_ms = int((time.monotonic() - ctx.t0) * 1000)
+                    effective_url = turn_chat_url or fallback_chat_url
+                    if attempt == 0 and ctx.on_start is not None:
+                        ctx.on_start(
+                            ctx.model,
+                            ctx.acquired.name,
+                            ctx.acquired.profile.type,
+                            ctx.repo_path,
+                            reopened.task_id,
                         )
+                    if ctx.on_session is not None and effective_url and is_continuable_chat_url(effective_url):
+                        ctx.on_session(effective_url)
+                    if captured_task_id is not None and not captured_task_id:
+                        captured_task_id.append(reopened.task_id)
+                    return AskResult(
+                        response=rep.summary,
+                        model=ctx.model,
+                        profile=ctx.acquired.name,
+                        profile_type=ctx.acquired.profile.type,
+                        chat_url=effective_url,
+                        repo_path=ctx.repo_path,
+                        elapsed_ms=elapsed_ms,
+                        completed_at=_utc_iso(),
+                        outcome=rep.outcome,
+                        task_id=reopened.task_id,
+                        summary=rep.summary,
+                        changed_files=tuple(rep.changed_files),
+                        commands_run=tuple(rep.commands_run),
+                    )
+                print(
+                    f"warning: task '{reopened.task_id}' is marked reported but its report is missing; "
+                    "creating a new task",
+                    file=sys.stderr,
+                )
+            else:
+                task = reopened
                 watch_existing = True
         if task is None:
             task = enqueue_task(
@@ -249,6 +272,8 @@ def _run_turn(
                 workspace_roots=ctx.cfg.mcp.workspace_roots,
                 ttl_s=ctx.task_ttl_s,
             )
+        if captured_task_id is not None and (not captured_task_id or captured_task_id[-1] != task.task_id):
+            captured_task_id.append(task.task_id)
         if warn_workspace and repo_p is not None and not task.workspace_matched:
             print(
                 f"warning: repo path {repo_p} is outside configured mcp.workspace_roots",
@@ -579,7 +604,7 @@ def execute_ask(
                 effective_chat_url = chat_url
                 is_continuation = True
                 include_mention = False
-            elif continue_session:
+            elif continue_session or resume_task_id:
                 saved = load_session(acquired.name, prepared.repo_path)
                 if saved is None:
                     raise GemdelegateError(
@@ -640,6 +665,7 @@ def execute_ask(
                 t0=t0,
             )
             captured_urls: list[str] = []
+            captured_task_ids: list[str] = []
             max_transient_retries = max(0, int(cfg.limits.transient_retries))
             transient_attempt = 0
             turn_raw_prompt = prepared.raw_prompt
@@ -652,6 +678,11 @@ def execute_ask(
             turn_include_mention = include_mention
             while True:
                 try:
+                    attempt_resume_task_id = (
+                        resume_task_id
+                        if transient_attempt == 0
+                        else (captured_task_ids[-1] if captured_task_ids else resume_task_id)
+                    )
                     result = _run_turn(
                         turn_ctx,
                         raw_prompt=turn_raw_prompt,
@@ -663,7 +694,8 @@ def execute_ask(
                         warn_workspace=(transient_attempt == 0),
                         attempt=transient_attempt,
                         captured_chat_url=captured_urls,
-                        resume_task_id=resume_task_id if transient_attempt == 0 else None,
+                        captured_task_id=captured_task_ids,
+                        resume_task_id=attempt_resume_task_id,
                     )
                     break
                 except GemdelegateError as exc:
