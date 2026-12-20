@@ -296,3 +296,95 @@ def test_continue_with_chat_url_skips_mention_and_does_not_require_saved_session
     assert captured["chat_url"] == url
     assert captured["is_continuation"] is True
     assert "@Gembridge" not in str(captured["prompt"])
+
+
+def test_continue_filters_playwright_errors_from_retry_context(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = _make_cfg(tmp_path, monkeypatch, mcp_enabled=True)
+    captured: dict[str, object] = {}
+
+    class _CapBackend(FakeBackend):
+        async def ask(self, **kwargs):
+            captured.update(kwargs)
+            report_task_done(kwargs["task_id"], outcome="completed", summary="continued")
+            return await super().ask(**kwargs)
+
+    noisy_prompt = (
+        "Continue the unfinished job. The previous run exited with code 1. Stderr/output tail:\n\n"
+        "INTERNAL_ERROR — Page.goto: Timeout 120000ms exceeded.\n\n"
+        "Call log:\n\n"
+        '- navigating to "https://gemini.google.com/app", waiting until "domcontentloaded"'
+        " — re-run with -v for a traceback"
+    )
+    res = execute_ask(
+        cfg,
+        prompt_arg=noisy_prompt,
+        chat_url="https://gemini.google.com/app/thread999",
+        continue_session=True,
+        backend=_CapBackend(),
+        geoip_transport=_mock_geoip_transport(),
+        hub_transport=_mock_hub_transport(),
+    )
+    assert res.outcome == "completed"
+    sent = str(captured["prompt"])
+    assert "Continue the unfinished job." in sent
+    assert "Page.goto" not in sent
+    assert "INTERNAL_ERROR" not in sent
+    assert "Call log:" not in sent
+    assert "Stderr/output tail:" not in sent
+
+
+def test_initial_ask_does_not_filter_playwright_errors_from_user_prompt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = _make_cfg(tmp_path, monkeypatch, mcp_enabled=True)
+    captured: dict[str, object] = {}
+
+    class _CapBackend(FakeBackend):
+        async def ask(self, **kwargs):
+            captured.update(kwargs)
+            report_task_done(kwargs["task_id"], outcome="completed", summary="fixed")
+            return await super().ask(**kwargs)
+
+    prompt = (
+        "Fix this Playwright error in our test suite:\n\n"
+        "Page.goto: Timeout 120000ms exceeded.\n"
+        "Call log:\n"
+        '- navigating to "https://gemini.google.com/app", waiting until "domcontentloaded"'
+    )
+    res = execute_ask(
+        cfg,
+        prompt_arg=prompt,
+        continue_session=False,
+        backend=_CapBackend(),
+        geoip_transport=_mock_geoip_transport(),
+        hub_transport=_mock_hub_transport(),
+    )
+    assert res.outcome == "completed"
+    sent = str(captured["prompt"])
+    assert "Page.goto: Timeout 120000ms exceeded." in sent
+    assert "Call log:" in sent
+
+
+def test_continue_dom_fallback_also_filters_playwright_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = _make_cfg(tmp_path, monkeypatch, mcp_enabled=False)
+    be = FakeBackend(chat_url="https://gemini.google.com/app/dom999")
+    noisy_prompt = (
+        "Continue the unfinished job. The previous run exited with code 1. Stderr/output tail:\n\n"
+        "INTERNAL_ERROR — Page.goto: Timeout 120000ms exceeded.\n\n"
+        "Call log:\n\n"
+        '- navigating to "https://gemini.google.com/app", waiting until "domcontentloaded"'
+    )
+    execute_ask(
+        cfg,
+        prompt_arg=noisy_prompt,
+        no_prefix=True,
+        chat_url="https://gemini.google.com/app/dom999",
+        continue_session=True,
+        backend=be,
+        geoip_transport=_mock_geoip_transport(),
+    )
+    assert be.calls[0]["prompt"] == "Continue the unfinished job."

@@ -19,7 +19,7 @@ All default tests pass offline — Playwright and HTTP are mocked; live tests ar
 3. `cli_catalog.py` & `cli_help.py` — Command metadata catalog, plain-text `full` help, Rich `compact` help, and `--help-json` rendering.
 4. `config.py` — Pydantic v2 config & profile models (`ProxyConfig`, `BrowserConfig`, `PacingConfig`, `LimitsConfig`, `McpConfig`, `ApprovalsConfig`, `SelectorsConfig`) under `GEMDELEGATE_CONFIG_DIR`.
 5. `backend.py`, `browser_cdp.py`, `selectors.py` & `dom_extract.py` — Long-lived single-tab Chrome/Chromium/Brave subprocess + Playwright CDP attach (`connect_over_cdp`), DOM selectors, and stdlib HTML-to-Markdown response extraction.
-6. `runner.py` & `prompt.py` — Prompt loading/repo context assembly, Browser-UI inline MCP delivery (Task/Chat mode) vs `--allow-dom-fallback` orchestration, and pool slot acquisition.
+6. `runner.py`, `prompt.py` & `retry_context.py` — Prompt loading/repo context assembly, `--continue` host/Playwright error sanitization, Browser-UI inline MCP delivery (Task/Chat mode) vs `--allow-dom-fallback` orchestration, and pool slot acquisition.
 7. `task_queue.py` & `mcp_stdio.py` — Atomic per-task JSON queue (15m sliding TTL, workspace root mapping, inline prompt assembly, GemBridge health probe) and stdlib JSON-RPC 2.0 `stdio` MCP server (`report_task_progress`, `report_task_done`).
 8. `approvals.py` & `safety.py` — Fail-closed MCP approval card policy engine + JSONL audit log, identity markers (`.identity.json`), persistent halts (`.halted.json`), and manual rotation audit log.
 9. `pacing.py`, `pool.py` & `locking.py` — Deterministic fixed pacing (`min_delay_s`, `daily_cap`, `model_cooldown_s`, no jitter), profile pool selection, and file-backed concurrency/browser locks.
