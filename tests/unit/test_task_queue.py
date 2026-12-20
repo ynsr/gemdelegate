@@ -138,8 +138,6 @@ def test_gembridge_health():
 
 
 def test_build_inline_prompt_variants():
-    from gemdelegate.task_queue import REMOTE_WORKSPACE_RULE
-
     full = build_inline_prompt(
         "Fix the failing test",
         "abc12345",
@@ -147,39 +145,31 @@ def test_build_inline_prompt_variants():
         app_mention="@Gembridge",
         include_mention=True,
     )
-    assert full.startswith("@Gembridge\nWorkspace: personal/gemdelegate\n\nFix the failing test\n\n")
-    assert REMOTE_WORKSPACE_RULE in full
-    for token in ("files_search_batch", "files_read_batch", "files_patch", "job_submit"):
-        assert token in full
-    assert (
-        full.index("Fix the failing test")
-        < full.index(REMOTE_WORKSPACE_RULE)
-        < full.index("gmd__report_task_progress")
+    assert full == (
+        "@Gembridge\nWorkspace: personal/gemdelegate\n\n"
+        "Fix the failing test\n\n"
+        '@running-gembridge-tasks task_id="abc12345"'
     )
-    assert 'task_id="abc12345"' in full
-    assert "gmd__report_task_progress" in full
-    assert "gmd__report_task_done" in full
     assert "gmd__get_pending_task" not in full
+    assert "files_search_batch" not in full
 
     no_mention = build_inline_prompt(
         "Follow up",
         "abc12345",
         workspace_hint="personal/gemdelegate",
         include_mention=False,
-        is_continuation=True,
     )
     assert "@Gembridge" not in no_mention
-    assert no_mention.startswith("Workspace: personal/gemdelegate\n\nFollow up\n\n")
-    assert REMOTE_WORKSPACE_RULE not in no_mention
-    assert "gmd__report_task_progress" in no_mention
-    assert "gmd__report_task_done" in no_mention
+    assert no_mention == (
+        "Workspace: personal/gemdelegate\n\n"
+        "Follow up\n\n"
+        '@running-gembridge-tasks task_id="abc12345"'
+    )
 
     bare = build_inline_prompt("Just text", "abc12345", workspace_hint="", include_mention=False)
     assert "@Gembridge" not in bare
     assert "Workspace:" not in bare
-    assert bare.startswith("Just text\n\n")
-    assert REMOTE_WORKSPACE_RULE in bare
-    assert "gmd__report_task_done" in bare
+    assert bare == 'Just text\n\n@running-gembridge-tasks task_id="abc12345"'
 
 
 def test_report_task_progress_slides_ttl_and_updates_record(tmp_path, monkeypatch) -> None:

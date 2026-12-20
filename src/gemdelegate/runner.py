@@ -229,7 +229,6 @@ def _run_turn(
             workspace_hint=task.workspace_hint,
             app_mention=ctx.cfg.mcp.app_mention,
             include_mention=include_mention,
-            is_continuation=is_continuation,
         )
         if ctx.cfg.mcp.nudge_enabled and not ctx.no_nudge:
             mention = ctx.cfg.mcp.app_mention.strip() or "@Gembridge"
