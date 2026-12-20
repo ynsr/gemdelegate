@@ -2,7 +2,7 @@
 
 `gemdelegate` (`gmd`) integrates with [`GemBridge`](https://github.com/mingzi206-gh/GemBridge) using Browser-UI inline prompt delivery:
 
-1. `gmd ask` registers a task in the local task queue (`state_dir()/tasks/<task_id>.json`) and sends the full prompt (plus `@Gembridge`, mapped `Workspace:` hint, remote GemBridge workspace & batch-mode efficiency rule on initial turns, and `gmd__report_task_progress` / `gmd__report_task_done` instructions) directly in Gemini Web.
+1. `gmd ask` registers a task in the local task queue (`state_dir()/tasks/<task_id>.json`) and sends the full prompt (plus `@Gembridge`, optional mapped `Workspace:` hint, and `@running-gembridge-tasks task_id="<task_id>"` footer) directly in Gemini Web.
 2. Gemini Web invokes `GemBridge` over OAuth 2.1 + public HTTPS (see [tunnels.md](tunnels.md)).
 3. `GemBridge`'s Local MCP Hub (**Direct** mode) bridges `gmd mcp-stdio` as server `gmd`, exposing `gmd__report_task_progress` and `gmd__report_task_done`.
 4. `gmd` handles `@Gembridge` approval cards (M5b), slides the 15-minute inactivity timeout on `report_task_progress` heartbeats or DOM activity, receives the structured completion report from `report_task_done` (or falls back to DOM settle if unreported), and emits the result (`untrusted=true`).
@@ -29,6 +29,7 @@
    - `gmd__report_task_progress` (`readOnlyHint=false`, `destructiveHint=false`, `idempotentHint=true`, `openWorldHint=false`)
    - `gmd__report_task_done` (`readOnlyHint=false`, `destructiveHint=false`, `idempotentHint=true`, `openWorldHint=false`)
 6. In Gemini Web (`@Gembridge` connected app settings), click **Sync schema**.
+7. Ensure the `@running-gembridge-tasks` skill is installed and available in Gemini Web. Because `gmd ask` no longer inlines verbose reporting instructions, every prompt relies on `@running-gembridge-tasks task_id="<task_id>"` to read the `task_id` parameter and report progress/completion via `gmd__report_task_progress` and `gmd__report_task_done`.
 
 ---
 

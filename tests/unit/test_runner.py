@@ -635,7 +635,7 @@ def test_execute_ask_rejects_non_positive_task_ttl(tmp_path, monkeypatch) -> Non
     assert exc.value.code == "INVALID_INPUT"
 
 
-def test_execute_ask_remote_rule_ui_mode_and_timeout_marks_failed(monkeypatch, tmp_path) -> None:
+def test_execute_ask_skill_footer_ui_mode_and_timeout_marks_failed(monkeypatch, tmp_path) -> None:
     import re
 
     from gemdelegate.session import load_session
