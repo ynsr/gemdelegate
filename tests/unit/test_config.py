@@ -217,20 +217,20 @@ def test_save_config_sets_0600_permissions(monkeypatch, tmp_path):
     assert (saved.stat().st_mode & 0o777) == 0o600
 
 
-def test_mcp_default_task_ttl_is_15_minutes() -> None:
-    assert McpConfig().task_ttl_s == 900
+def test_mcp_default_task_ttl_is_2_hours() -> None:
+    assert McpConfig().task_ttl_s == 7200
 
 
 def test_new_default_timeouts_delays_and_mode() -> None:
     cfg = Config()
-    assert cfg.limits.timeout_s == 900
+    assert cfg.limits.timeout_s == 7200
     assert cfg.limits.page_load_timeout_s == 120
     assert cfg.limits.max_task_duration_s == 0
     assert cfg.limits.submit_delay_min_s == 1.0
     assert cfg.limits.submit_delay_max_s == 2.0
     assert cfg.limits.default_mode == "task"
     assert cfg.limits.transient_retries == 1
-    assert cfg.mcp.task_ttl_s == 900
+    assert cfg.mcp.task_ttl_s == 7200
 
 
 def test_limits_submit_delay_and_page_load_validation() -> None:

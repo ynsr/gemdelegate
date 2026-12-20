@@ -982,9 +982,11 @@ def test_execute_ask_persists_chat_url_and_retries_with_continue_on_transient_er
         assert fb.calls[1]["chat_url"] == "https://gemini.google.com/app/persist123"
         assert "@running-gembridge-tasks" in fb.calls[1]["prompt"]
         assert "@Gembridge" not in fb.calls[1]["prompt"]
-        # Failed attempt 1 task was marked failed; session was persisted
+        # Attempt 2 reopens and watches the same task_id instead of abandoning it as failed
+        assert captured_tids[1] == captured_tids[0]
+        assert fb.calls[1]["watch_existing"] is True
         rec0 = get_task(captured_tids[0])
-        assert rec0 is not None and rec0.status == "failed" and rec0.fail_reason == "transient UI error"
+        assert rec0 is not None and rec0.status == "reported"
         saved = load_session("retry1", str(tmp_path))
         assert saved is not None and saved.chat_url == "https://gemini.google.com/app/persist123"
 

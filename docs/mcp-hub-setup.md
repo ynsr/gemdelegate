@@ -42,7 +42,7 @@ Configure `GemBridge` with `~/projects` as the primary workspace and `~/dev` as 
 enabled = true
 app_mention = "@Gembridge"
 gembridge_health_url = "http://127.0.0.1:8787/health"
-task_ttl_s = 900
+task_ttl_s = 7200
 
 [mcp.workspace_roots]
 "" = "~/projects"

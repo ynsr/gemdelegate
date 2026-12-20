@@ -108,6 +108,27 @@ _TRANSIENT_GOTO_MARKERS: tuple[str, ...] = (
     "ssl",
     "handshake",
 )
+_TARGET_CLOSED_MARKERS: tuple[str, ...] = (
+    "target page, context or browser has been closed",
+    "target closed",
+    "browser has been closed",
+    "context or browser has been closed",
+    "page closed",
+    "connection closed while reading from the driver",
+)
+_DEFAULT_MAX_TAB_RECOVERIES = 2
+_DEFAULT_RESUME_PROBE_SAMPLES = 2
+_DEFAULT_RESUME_PROBE_INTERVAL_S = 0.25
+
+
+def _is_target_closed_error(exc: Exception) -> bool:
+    """Return True if Playwright raised a closed-target/page/browser error."""
+    if isinstance(exc, (GemdelegateError, KeyboardInterrupt, asyncio.CancelledError)):
+        return False
+    if type(exc).__name__ == "TargetClosedError":
+        return True
+    msg = str(exc).lower()
+    return any(marker in msg for marker in _TARGET_CLOSED_MARKERS)
 
 
 def _is_recoverable_warmup_error(exc: GemdelegateError) -> bool:
@@ -183,6 +204,7 @@ class GeminiBackend(ABC):
         on_dom_activity: Callable[[], None] | None = None,
         on_chat_url: Callable[[str], None] | None = None,
         max_task_duration_s: float = 0.0,
+        watch_existing: bool = False,
     ) -> AskResponse: ...
 
     @abstractmethod
@@ -247,6 +269,7 @@ class FakeBackend(GeminiBackend):
         on_dom_activity: Callable[[], None] | None = None,
         on_chat_url: Callable[[str], None] | None = None,
         max_task_duration_s: float = 0.0,
+        watch_existing: bool = False,
     ) -> AskResponse:
         self.calls.append({
             "prompt": prompt,
@@ -260,6 +283,7 @@ class FakeBackend(GeminiBackend):
             "nudge_prompt": nudge_prompt, "nudge_wait_s": nudge_wait_s, "is_continuation": is_continuation,
             "page_load_timeout_s": page_load_timeout_s, "ui_mode": ui_mode,
             "max_task_duration_s": max_task_duration_s,
+            "watch_existing": watch_existing,
             "on_activity_check": on_activity_check, "on_dom_activity": on_dom_activity,
             "on_chat_url": on_chat_url,
         })
@@ -326,6 +350,9 @@ class PlaywrightBackend(GeminiBackend):
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
         warmup_reloads: int = _WARMUP_MAX_RELOADS,
         warmup_backoff_s: float = 1.0,
+        max_tab_recoveries: int = _DEFAULT_MAX_TAB_RECOVERIES,
+        resume_probe_samples: int = _DEFAULT_RESUME_PROBE_SAMPLES,
+        resume_probe_interval_s: float = _DEFAULT_RESUME_PROBE_INTERVAL_S,
     ) -> None:
         self.selectors: SelectorSet = build_selectors(selector_overrides)
         self.pace_after_click_s = max(0.0, float(pace_after_click_s))
@@ -337,7 +364,66 @@ class PlaywrightBackend(GeminiBackend):
         self._sleep_fn = sleep_fn
         self.warmup_reloads = max(0, int(warmup_reloads))
         self.warmup_backoff_s = max(0.0, float(warmup_backoff_s))
+        self.max_tab_recoveries = max(0, int(max_tab_recoveries))
+        self.resume_probe_samples = max(1, int(resume_probe_samples))
+        self.resume_probe_interval_s = max(0.0, float(resume_probe_interval_s))
         self._last_seen_picker: dict[str, str] | None = None
+
+    async def _probe_session_streaming(
+        self,
+        page: Any,
+        *,
+        approval_tracker: ApprovalTracker | None,
+        profile_name: str,
+        task_id: str | None,
+        poll_interval_ms: int,
+    ) -> tuple[bool, int, str, str]:
+        """Probe whether an already-open Gemini session is currently streaming or active.
+
+        Returns ``(is_streaming, response_count, latest_text, activity_fp)``.
+        """
+        async def _check_card() -> bool:
+            if approval_tracker is not None:
+                return await handle_approval_card(
+                    page,
+                    self.selectors.approval_card,
+                    approval_tracker,
+                    profile=profile_name,
+                    task_id=task_id,
+                    poll_interval_ms=poll_interval_ms,
+                )
+            return await self._any_visible_now(page, self.selectors.approval_card)
+
+        await self._first_visible(page, self.selectors.response_container, timeout_ms=2000)
+        count1, _ = await snapshot_responses(page, self.selectors.response_container)
+        text1 = await read_new_response(page, self.selectors.response_container, max(0, count1 - 1)) or ""
+        act1 = await read_response_activity_fingerprint(page, 0)
+        generating = await self._any_visible_now(page, self.selectors.stop_button)
+        tool_active = await self._any_visible_now(page, self.selectors.tool_activity_indicator)
+        card_visible = await _check_card()
+        if generating or tool_active or card_visible:
+            return True, count1, text1, act1
+        extra_samples = max(0, int(self.resume_probe_samples) - 1)
+        if extra_samples > 0 and self.resume_probe_interval_s > 0.0:
+            prev_count, prev_text, prev_act = count1, text1, act1
+            for _ in range(extra_samples):
+                await self._sleep_fn(self.resume_probe_interval_s)
+                count_n, _ = await snapshot_responses(page, self.selectors.response_container)
+                text_n = await read_new_response(page, self.selectors.response_container, max(0, count_n - 1)) or ""
+                act_n = await read_response_activity_fingerprint(page, 0)
+                generating_n = await self._any_visible_now(page, self.selectors.stop_button)
+                tool_active_n = await self._any_visible_now(page, self.selectors.tool_activity_indicator)
+                card_visible_n = await _check_card()
+                changed = (
+                    (count_n > prev_count)
+                    or (len(text_n) > len(prev_text))
+                    or (bool(act_n) and act_n != prev_act)
+                )
+                if generating_n or tool_active_n or card_visible_n or changed:
+                    return True, count_n, text_n, act_n
+                prev_count, prev_text, prev_act = count_n, text_n, act_n
+            return False, prev_count, prev_text, prev_act
+        return False, count1, text1, act1
 
     async def _pre_submit_delay(self) -> None:
         if self.submit_delay_max_s > 0.0:
@@ -905,6 +991,7 @@ class PlaywrightBackend(GeminiBackend):
         on_dom_activity: Callable[[], None] | None = None,
         on_chat_url: Callable[[str], None] | None = None,
         max_task_duration_s: float = 0.0,
+        watch_existing: bool = False,
     ) -> AskResponse:
         from playwright.async_api import async_playwright
 
@@ -978,10 +1065,23 @@ class PlaywrightBackend(GeminiBackend):
                         await self._handle_known_or_unknown_dialogs(page)
 
                         composer_started = time.monotonic()
+                        if watch_existing and (
+                            await self._any_visible_now(page, self.selectors.stop_button)
+                            or await self._any_visible_now(page, self.selectors.tool_activity_indicator)
+                            or await self._any_visible_now(page, self.selectors.approval_card)
+                        ):
+                            composer = await self._first_visible(page, self.selectors.composer, timeout_ms=250)
+                            break
                         composer = await self._first_visible(
                             page, self.selectors.composer, timeout_ms=_remaining_warmup_ms()
                         )
                         if composer is None:
+                            if watch_existing and (
+                                await self._any_visible_now(page, self.selectors.stop_button)
+                                or await self._any_visible_now(page, self.selectors.tool_activity_indicator)
+                                or await self._any_visible_now(page, self.selectors.approval_card)
+                            ):
+                                break
                             await self._check_page_state(page, http_statuses)
                             diag = await self._collect_ui_diagnostics(
                                 page,
@@ -994,34 +1094,37 @@ class PlaywrightBackend(GeminiBackend):
                                 "verify session with `gmd status`",
                             )
 
-                        await ensure_ui_mode(
-                            page,
-                            ui_mode,
-                            task_selectors=self.selectors.task_mode_button,
-                            chat_selectors=self.selectors.chat_mode_button,
-                            first_visible=self._first_visible,
-                            required=chat_url is None and not is_continuation,
-                            pace_after_click_s=self.pace_after_click_s,
-                            sleep_fn=self._sleep_fn,
-                            toggle_timeout_ms=_remaining_warmup_ms(),
-                        )
-                        composer = await self._first_visible(page, self.selectors.composer, timeout_ms=5000) or composer
-                        if model is not None:
-                            await self._select_model(
-                                page, model, picker_timeout_ms=_remaining_warmup_ms()
-                            )
-                        if thinking_level is not None:
-                            await select_thinking_level(
+                        if not watch_existing:
+                            await ensure_ui_mode(
                                 page,
-                                thinking_level,
-                                picker_selectors=self.selectors.model_picker_button,
-                                trigger_selectors=self.selectors.thinking_level_trigger,
-                                option_selectors=self.selectors.thinking_level_option,
+                                ui_mode,
+                                task_selectors=self.selectors.task_mode_button,
+                                chat_selectors=self.selectors.chat_mode_button,
                                 first_visible=self._first_visible,
-                                click_and_pace=self._click_and_pace,
-                                is_option_enabled=self._is_option_enabled,
-                                picker_timeout_ms=_remaining_warmup_ms(),
+                                required=chat_url is None and not is_continuation,
+                                pace_after_click_s=self.pace_after_click_s,
+                                sleep_fn=self._sleep_fn,
+                                toggle_timeout_ms=_remaining_warmup_ms(),
                             )
+                            composer = (
+                                await self._first_visible(page, self.selectors.composer, timeout_ms=5000) or composer
+                            )
+                            if model is not None:
+                                await self._select_model(
+                                    page, model, picker_timeout_ms=_remaining_warmup_ms()
+                                )
+                            if thinking_level is not None:
+                                await select_thinking_level(
+                                    page,
+                                    thinking_level,
+                                    picker_selectors=self.selectors.model_picker_button,
+                                    trigger_selectors=self.selectors.thinking_level_trigger,
+                                    option_selectors=self.selectors.thinking_level_option,
+                                    first_visible=self._first_visible,
+                                    click_and_pace=self._click_and_pace,
+                                    is_option_enabled=self._is_option_enabled,
+                                    picker_timeout_ms=_remaining_warmup_ms(),
+                                )
                         break
                     except GemdelegateError as exc:
                         if (
@@ -1057,33 +1160,81 @@ class PlaywrightBackend(GeminiBackend):
                 before_count, _before_last_fp = await snapshot_responses(page, self.selectors.response_container)
                 before_activity_count = await snapshot_activity_containers(page)
 
-                await prepare_composer_prompt(
-                    page,
-                    composer,
-                    prompt,
-                    click_and_pace=self._click_and_pace,
-                    input_prompt=self._input_prompt,
-                )
-                await self._pre_submit_delay()
-                send_btn = await self._first_visible(page, self.selectors.send_button, timeout_ms=3000)
-                await self._submit_prompt(composer, send_btn, prompt)
+                emitted = ""
+                pre_nudge_reply = ""
+                last_activity_fp = ""
+                saw_response = False
+                saw_busy = False
+                nudged = False
+                nudge_activity_seen = False
+                post_nudge_idle_deadline: float | None = None
+                skip_submit = False
+                submit_text = prompt
+
+                if watch_existing and chat_url is not None:
+                    is_streaming, probe_count, probe_text, probe_act = await self._probe_session_streaming(
+                        page,
+                        approval_tracker=approval_tracker,
+                        profile_name=profile_name,
+                        task_id=task_id,
+                        poll_interval_ms=poll_interval_ms,
+                    )
+                    if is_streaming:
+                        skip_submit = True
+                        before_count = max(0, probe_count - 1)
+                        before_activity_count = 0
+                        emitted = probe_text
+                        last_activity_fp = probe_act
+                        saw_response = bool(probe_text)
+                        saw_busy = True
+                    else:
+                        if on_poll is not None and (early := on_poll()) is not None:
+                            return AskResponse(
+                                response=early.response,
+                                model=early.model or model,
+                                chat_url=early.chat_url or chat_url.strip(),
+                            )
+                        if nudge_prompt:
+                            pre_nudge_reply = probe_text
+                            submit_text = nudge_prompt
+                            nudged = True
+                        else:
+                            return AskResponse(
+                                response=probe_text.strip(),
+                                model=model,
+                                chat_url=chat_url.strip(),
+                            )
+
+                if not skip_submit:
+                    if composer is None:
+                        composer = await self._first_visible(page, self.selectors.composer, timeout_ms=5000)
+                    if composer is None:
+                        raise GemdelegateError(
+                            "UI_SELECTOR_FAILED",
+                            "prompt composer not found",
+                            "verify session with `gmd status`",
+                        )
+                    await prepare_composer_prompt(
+                        page,
+                        composer,
+                        submit_text,
+                        click_and_pace=self._click_and_pace,
+                        input_prompt=self._input_prompt,
+                    )
+                    await self._pre_submit_delay()
+                    send_btn = await self._first_visible(page, self.selectors.send_button, timeout_ms=3000)
+                    await self._submit_prompt(composer, send_btn, submit_text)
 
                 started_at = time.monotonic()
                 hard_deadline = started_at + max_task_duration_s if max_task_duration_s > 0.0 else None
-                deadline = started_at + timeout_s
-                emitted = ""
-                pre_nudge_reply = ""
+                deadline = started_at + (max(nudge_wait_s, 0.0) if nudged else timeout_s)
                 last_change = started_at
-                last_activity_fp = ""
                 locked_chat_url: str | None = (
                     chat_url.strip() if (chat_url and is_continuable_chat_url(chat_url)) else None
                 )
                 last_notified_url = ""
-                saw_response = False
-                nudged = False
-                nudge_activity_seen = False
-                post_nudge_idle_deadline: float | None = None
                 reloaded_once = False
+                tab_recoveries = 0
                 stability = ReplyStability()
 
                 def _norm_url(raw_u: str) -> str:
@@ -1115,6 +1266,7 @@ class PlaywrightBackend(GeminiBackend):
                     return _norm_url(str(getattr(page, "url", ""))) == _norm_url(locked_chat_url)
 
                 async def _reload_and_recover(reload_url: str) -> tuple[AskResponse | None, str | None]:
+                    assert page is not None
                     with contextlib.suppress(Exception):
                         await page.goto(
                             reload_url,
@@ -1152,147 +1304,283 @@ class PlaywrightBackend(GeminiBackend):
                     if touch_dom and on_dom_activity is not None:
                         on_dom_activity()
 
-                while time.monotonic() < deadline and (hard_deadline is None or time.monotonic() < hard_deadline):
-                    activity_this_tick = False
-                    await self._check_page_state(page, http_statuses)
-                    _notify_chat_url()
-                    if on_poll is not None and (early := on_poll()) is not None:
-                        return AskResponse(
-                            response=early.response,
-                            model=early.model or model,
-                            chat_url=early.chat_url or locked_chat_url or page.url,
+                async def _reopen_session_tab(recover_url: str) -> AskResponse | None:
+                    nonlocal page, browser, resp_handler, tab_recoveries
+                    nonlocal before_count, before_activity_count, emitted, last_activity_fp
+                    nonlocal saw_response, saw_busy, deadline
+                    tab_recoveries += 1
+                    print(
+                        f"warning: Gemini browser tab closed during polling; reopening {recover_url} "
+                        f"in a new tab (attempt {tab_recoveries}/{self.max_tab_recoveries})",
+                        file=sys.stderr,
+                    )
+                    if page is not None and resp_handler is not None and hasattr(page, "remove_listener"):
+                        with contextlib.suppress(Exception):
+                            page.remove_listener("response", resp_handler)
+                    if page is not None:
+                        with contextlib.suppress(Exception):
+                            await page.close()
+                    page = None
+                    try:
+                        page, _ = await self._acquire_page(
+                            browser, timezone, webrtc_js_patch=webrtc_js_patch, reuse_tab=False
                         )
-                    if on_activity_check is not None and on_activity_check():
-                        activity_this_tick = True
-                        _record_activity(time.monotonic(), touch_dom=False, update_last_change=False)
+                    except Exception as acq_exc:
+                        if not _is_target_closed_error(acq_exc):
+                            raise
+                        with contextlib.suppress(Exception):
+                            await browser.close()
+                        reconnected_meta = ensure_cdp_browser(
+                            profile_dir,
+                            proxy_url=proxy_url,
+                            timezone=timezone,
+                            headed=headed,
+                            browser_binary=exe,
+                            extra_args=extra_args,
+                            max_concurrency=max_concurrency,
+                            password_store=password_store,
+                            profile_name=profile_name,
+                        )
+                        browser = await p.chromium.connect_over_cdp(reconnected_meta.ws_url)
+                        page, _ = await self._acquire_page(
+                            browser, timezone, webrtc_js_patch=webrtc_js_patch, reuse_tab=False
+                        )
+                    assert page is not None
+                    await self._ensure_headless_desktop_viewport(page, headed=headed)
+                    if hasattr(page, "on") and resp_handler is not None:
+                        with contextlib.suppress(Exception):
+                            page.on("response", resp_handler)
+                    assert page is not None
+                    http_statuses.clear()
+                    await page.goto(
+                        recover_url,
+                        wait_until="domcontentloaded",
+                        timeout=max(1000, int(page_load_timeout_s * 1000)),
+                    )
+                    await self._check_page_state(page, http_statuses)
+                    await self._wait_for_page_identity(
+                        page,
+                        profile_dir,
+                        forbidden_emails_sha256,
+                        timeout_s=min(page_load_timeout_s, 30.0),
+                        http_statuses=http_statuses,
+                    )
+                    await self._handle_known_or_unknown_dialogs(page)
+                    if on_poll is not None and (early_after := on_poll()) is not None:
+                        return AskResponse(
+                            response=early_after.response,
+                            model=early_after.model or model,
+                            chat_url=early_after.chat_url or recover_url,
+                        )
                     if not _on_expected_chat():
                         stability.reset()
-                        await asyncio.sleep(poll_interval_ms / 1000.0)
-                        continue
-                    latest = await read_new_response(page, self.selectors.response_container, before_count)
-                    current_text = ""
-                    if latest is not None:
-                        current_text = latest
-                        saw_response = True
-                    if len(current_text) > len(emitted):
-                        delta = current_text[len(emitted) :]
-                        emitted = current_text
-                        activity_this_tick = True
-                        _record_activity(time.monotonic())
-                        if on_delta is not None and not is_transient_ui_error(current_text):
-                            on_delta(delta)
-                    else:
-                        act_fp = await read_response_activity_fingerprint(page, before_activity_count)
-                        if act_fp and act_fp != last_activity_fp:
-                            last_activity_fp = act_fp
-                            activity_this_tick = True
-                            _record_activity(time.monotonic())
+                        return None
+                    rec_streaming, rec_count, rec_text, rec_act = await self._probe_session_streaming(
+                        page,
+                        approval_tracker=approval_tracker,
+                        profile_name=profile_name,
+                        task_id=task_id,
+                        poll_interval_ms=poll_interval_ms,
+                    )
+                    before_count = max(0, rec_count - 1)
+                    before_activity_count = 0
+                    emitted = rec_text
+                    last_activity_fp = rec_act
+                    saw_response = bool(rec_text)
+                    saw_busy = rec_streaming
+                    stability.reset()
+                    if rec_streaming:
+                        _record_activity(time.monotonic(), update_last_change=False)
+                    elif not nudged:
+                        deadline = max(deadline, time.monotonic() + timeout_s)
+                    return None
 
-                    generating = await self._any_visible_now(page, self.selectors.stop_button)
-                    tool_active = await self._any_visible_now(page, self.selectors.tool_activity_indicator)
-                    if approval_tracker is not None:
-                        card_visible = await handle_approval_card(
-                            page, self.selectors.approval_card, approval_tracker,
-                            profile=profile_name, task_id=task_id, poll_interval_ms=poll_interval_ms,
-                        )
-                    else:
-                        card_visible = await self._any_visible_now(page, self.selectors.approval_card)
-                    if card_visible and approval_tracker is not None:
-                        activity_this_tick = True
-                        _record_activity(time.monotonic())
-                    busy = generating or tool_active or card_visible
-                    if nudged and busy:
-                        post_nudge_idle_deadline = None
-                        if not nudge_activity_seen:
+                while time.monotonic() < deadline and (hard_deadline is None or time.monotonic() < hard_deadline):
+                    try:
+                        activity_this_tick = False
+                        await self._check_page_state(page, http_statuses)
+                        _notify_chat_url()
+                        if on_poll is not None and (early := on_poll()) is not None:
+                            return AskResponse(
+                                response=early.response,
+                                model=early.model or model,
+                                chat_url=early.chat_url or locked_chat_url or page.url,
+                            )
+                        if on_activity_check is not None and on_activity_check():
+                            activity_this_tick = True
+                            _record_activity(time.monotonic(), touch_dom=False, update_last_change=False)
+                        if not _on_expected_chat():
+                            stability.reset()
+                            await asyncio.sleep(poll_interval_ms / 1000.0)
+                            continue
+                        latest = await read_new_response(page, self.selectors.response_container, before_count)
+                        current_text = ""
+                        if latest is not None:
+                            current_text = latest
+                            saw_response = True
+                        if len(current_text) > len(emitted):
+                            delta = current_text[len(emitted) :]
+                            emitted = current_text
                             activity_this_tick = True
                             _record_activity(time.monotonic())
-                    elif nudged and nudge_activity_seen and not emitted and not activity_this_tick:
-                        now_idle = time.monotonic()
-                        if post_nudge_idle_deadline is None:
-                            post_nudge_idle_deadline = now_idle + max(nudge_wait_s, 0.0)
-                        if now_idle >= post_nudge_idle_deadline:
-                            break
-                    if not busy and is_transient_ui_error(emitted):
-                        if stability.observe(emitted, busy=False, now=time.monotonic()):
-                            if not reloaded_once and (reload_u := _continuable_url()) is not None:
-                                reloaded_once = True
-                                early_r, reloaded_txt = await _reload_and_recover(reload_u)
-                                if early_r is not None:
-                                    return early_r
-                                if reloaded_txt and not is_transient_ui_error(reloaded_txt):
-                                    emitted = reloaded_txt
-                                    saw_response = True
-                                    stability.reset()
-                                    _record_activity(time.monotonic(), touch_dom=False)
-                                    if on_delta is not None:
-                                        on_delta(reloaded_txt)
-                                    continue
-                            raise GemdelegateError(
-                                "TRANSIENT_UI_ERROR",
-                                f"Gemini Web UI returned transient error: {emitted.strip()}",
-                                "retry with `gmd ask --continue`",
+                            if on_delta is not None and not is_transient_ui_error(current_text):
+                                on_delta(delta)
+                        else:
+                            act_fp = await read_response_activity_fingerprint(page, before_activity_count)
+                            if act_fp and act_fp != last_activity_fp:
+                                last_activity_fp = act_fp
+                                activity_this_tick = True
+                                _record_activity(time.monotonic())
+
+                        generating = await self._any_visible_now(page, self.selectors.stop_button)
+                        tool_active = await self._any_visible_now(page, self.selectors.tool_activity_indicator)
+                        if approval_tracker is not None:
+                            card_visible = await handle_approval_card(
+                                page, self.selectors.approval_card, approval_tracker,
+                                profile=profile_name, task_id=task_id, poll_interval_ms=poll_interval_ms,
                             )
-                    elif on_poll is not None:
-                        if stability.observe(emitted, busy=busy, now=time.monotonic()):
-                            if (late := on_poll()) is not None:
-                                return AskResponse(
-                                    response=late.response,
-                                    model=late.model or model,
-                                    chat_url=late.chat_url or locked_chat_url or page.url,
-                                )
-                            if nudge_prompt and not nudged:
-                                pre_nudge_reply = emitted
-                                nudge_composer = await self._first_visible(
-                                    page, self.selectors.composer, timeout_ms=5000
-                                )
-                                if not _on_expected_chat():
-                                    stability.reset()
-                                    await asyncio.sleep(poll_interval_ms / 1000.0)
-                                    continue
-                                if nudge_composer is None:
-                                    return AskResponse(
-                                        response=pre_nudge_reply.strip(),
-                                        model=model,
-                                        chat_url=locked_chat_url or page.url,
-                                    )
-                                next_before_count, _ = await snapshot_responses(page, self.selectors.response_container)
-                                next_before_activity_count = await snapshot_activity_containers(page)
-                                await self._click_and_pace(nudge_composer)
-                                if not _on_expected_chat():
-                                    stability.reset()
-                                    await asyncio.sleep(poll_interval_ms / 1000.0)
-                                    continue
-                                await self._input_prompt(page, nudge_composer, nudge_prompt)
-                                nudge_send = await self._first_visible(
-                                    page, self.selectors.send_button, timeout_ms=3000
-                                )
-                                if not _on_expected_chat():
-                                    stability.reset()
-                                    await asyncio.sleep(poll_interval_ms / 1000.0)
-                                    continue
-                                await self._submit_prompt(nudge_composer, nudge_send, nudge_prompt)
-                                before_count = next_before_count
-                                before_activity_count = next_before_activity_count
-                                last_activity_fp = ""
-                                nudged = True
-                                nudge_activity_seen = False
+                        else:
+                            card_visible = await self._any_visible_now(page, self.selectors.approval_card)
+                        if card_visible and approval_tracker is not None:
+                            activity_this_tick = True
+                            _record_activity(time.monotonic())
+                        busy = generating or tool_active or card_visible
+                        if busy:
+                            saw_busy = True
+                            if on_dom_activity is not None:
+                                on_dom_activity()
+                            if nudged:
                                 post_nudge_idle_deadline = None
-                                stability.reset()
-                                emitted = ""
-                                saw_response = False
-                                last_change = time.monotonic()
-                                deadline = time.monotonic() + max(nudge_wait_s, 0.0)
-                            else:
-                                reply_text = (emitted or pre_nudge_reply).strip()
-                                return AskResponse(
-                                    response=reply_text, model=model, chat_url=locked_chat_url or page.url
+                                if not nudge_activity_seen:
+                                    activity_this_tick = True
+                                    _record_activity(time.monotonic())
+                        elif nudged and nudge_activity_seen and not emitted and not activity_this_tick:
+                            now_idle = time.monotonic()
+                            if post_nudge_idle_deadline is None:
+                                post_nudge_idle_deadline = now_idle + max(nudge_wait_s, 0.0)
+                            if now_idle >= post_nudge_idle_deadline:
+                                break
+                        if not busy and is_transient_ui_error(emitted):
+                            if stability.observe(emitted, busy=False, now=time.monotonic()):
+                                if not reloaded_once and (reload_u := _continuable_url()) is not None:
+                                    reloaded_once = True
+                                    early_r, reloaded_txt = await _reload_and_recover(reload_u)
+                                    if early_r is not None:
+                                        return early_r
+                                    if reloaded_txt and not is_transient_ui_error(reloaded_txt):
+                                        emitted = reloaded_txt
+                                        saw_response = True
+                                        stability.reset()
+                                        _record_activity(time.monotonic(), touch_dom=False)
+                                        if on_delta is not None:
+                                            on_delta(reloaded_txt)
+                                        continue
+                                raise GemdelegateError(
+                                    "TRANSIENT_UI_ERROR",
+                                    f"Gemini Web UI returned transient error: {emitted.strip()}",
+                                    "retry with `gmd ask --continue`",
                                 )
-                    elif busy:
-                        last_change = time.monotonic()
-                    elif saw_response and (time.monotonic() - last_change) * 1000 >= settle_ms:
-                        return AskResponse(
-                            response=emitted.strip(), model=model, chat_url=locked_chat_url or page.url
-                        )
+                        elif on_poll is not None:
+                            if stability.observe(emitted, busy=busy, now=time.monotonic(), allow_empty=saw_busy):
+                                if (late := on_poll()) is not None:
+                                    return AskResponse(
+                                        response=late.response,
+                                        model=late.model or model,
+                                        chat_url=late.chat_url or locked_chat_url or page.url,
+                                    )
+                                if nudge_prompt and not nudged:
+                                    pre_nudge_reply = emitted
+                                    nudge_composer = await self._first_visible(
+                                        page, self.selectors.composer, timeout_ms=5000
+                                    )
+                                    if not _on_expected_chat():
+                                        stability.reset()
+                                        await asyncio.sleep(poll_interval_ms / 1000.0)
+                                        continue
+                                    if nudge_composer is None:
+                                        return AskResponse(
+                                            response=pre_nudge_reply.strip(),
+                                            model=model,
+                                            chat_url=locked_chat_url or page.url,
+                                        )
+                                    next_before_count, _ = await snapshot_responses(
+                                        page, self.selectors.response_container
+                                    )
+                                    next_before_activity_count = await snapshot_activity_containers(page)
+                                    await self._click_and_pace(nudge_composer)
+                                    if not _on_expected_chat():
+                                        stability.reset()
+                                        await asyncio.sleep(poll_interval_ms / 1000.0)
+                                        continue
+                                    await self._input_prompt(page, nudge_composer, nudge_prompt)
+                                    nudge_send = await self._first_visible(
+                                        page, self.selectors.send_button, timeout_ms=3000
+                                    )
+                                    if not _on_expected_chat():
+                                        stability.reset()
+                                        await asyncio.sleep(poll_interval_ms / 1000.0)
+                                        continue
+                                    await self._submit_prompt(nudge_composer, nudge_send, nudge_prompt)
+                                    before_count = next_before_count
+                                    before_activity_count = next_before_activity_count
+                                    last_activity_fp = ""
+                                    nudged = True
+                                    nudge_activity_seen = False
+                                    post_nudge_idle_deadline = None
+                                    stability.reset()
+                                    emitted = ""
+                                    saw_response = False
+                                    saw_busy = False
+                                    last_change = time.monotonic()
+                                    deadline = time.monotonic() + max(nudge_wait_s, 0.0)
+                                else:
+                                    reply_text = (emitted or pre_nudge_reply).strip()
+                                    return AskResponse(
+                                        response=reply_text, model=model, chat_url=locked_chat_url or page.url
+                                    )
+                        elif busy:
+                            last_change = time.monotonic()
+                        elif saw_response and (time.monotonic() - last_change) * 1000 >= settle_ms:
+                            return AskResponse(
+                                response=emitted.strip(), model=model, chat_url=locked_chat_url or page.url
+                            )
+                    except Exception as poll_exc:
+                        if not _is_target_closed_error(poll_exc):
+                            raise
+                        if on_poll is not None and (early_closed := on_poll()) is not None:
+                            return AskResponse(
+                                response=early_closed.response,
+                                model=early_closed.model or model,
+                                chat_url=early_closed.chat_url or locked_chat_url or "",
+                            )
+                        recover_url = _continuable_url()
+                        last_closed_exc: Exception = poll_exc
+                        if recover_url is not None and tab_recoveries < self.max_tab_recoveries:
+                            recovered = False
+                            while tab_recoveries < self.max_tab_recoveries:
+                                try:
+                                    early_rec = await _reopen_session_tab(recover_url)
+                                    if early_rec is not None:
+                                        return early_rec
+                                    recovered = True
+                                    break
+                                except GemdelegateError:
+                                    raise
+                                except Exception as rec_exc:
+                                    if not _is_target_closed_error(rec_exc) and not _is_transient_goto_error(rec_exc):
+                                        raise GemdelegateError(
+                                            "TRANSIENT_UI_ERROR",
+                                            f"Gemini browser tab recovery failed: {rec_exc}",
+                                            "retry with `gmd ask --continue`",
+                                        ) from rec_exc
+                                    last_closed_exc = rec_exc
+                            if recovered:
+                                continue
+                        raise GemdelegateError(
+                            "TRANSIENT_UI_ERROR",
+                            f"Gemini browser tab/page closed during polling: {last_closed_exc}",
+                            "retry with `gmd ask --continue`",
+                        ) from last_closed_exc
                     await asyncio.sleep(poll_interval_ms / 1000.0)
 
                 if on_poll is not None and (late := on_poll()) is not None:

@@ -127,7 +127,7 @@ class PacingConfig(pydantic.BaseModel):
 
 class LimitsConfig(pydantic.BaseModel):
     model_config = {"extra": "forbid"}
-    timeout_s: int = 900
+    timeout_s: int = 7200
     page_load_timeout_s: int = 120
     max_task_duration_s: int = 0
     lock_wait_s: int = 180
@@ -197,7 +197,7 @@ class McpConfig(pydantic.BaseModel):
     enabled: bool = True
     app_mention: str = "@Gembridge"
     gembridge_health_url: str = "http://127.0.0.1:8787/health"
-    task_ttl_s: int = 900
+    task_ttl_s: int = 7200
     workspace_roots: dict[str, str] = pydantic.Field(
         default_factory=lambda: {"": "~/projects", "@dev": "~/dev"}
     )

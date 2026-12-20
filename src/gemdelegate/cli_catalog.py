@@ -60,7 +60,7 @@ def register_cli_help_catalog() -> None:
                 key_flags=(
                     "--file/-f/--prompt-file, --repo/--repo-path, --profile/-p,"
                     " --model/-m/--web-model, --mode, --thinking-level, --chat-url, --continue,"
-                    " --task-ttl, --headed/--headless,"
+                    " --resume-task-id, --task-ttl, --headed/--headless,"
                     " --allow-dom-fallback, --approval-mode, --no-nudge, --acceptance,"
                     " --acceptance-retries, --acceptance-timeout, --stream, --strict-outcome,"
                     " --dump-dom, --output/-o, --json"
@@ -123,7 +123,7 @@ def register_cli_help_catalog() -> None:
                 summary="Run the 2-tool stdio MCP server (report_task_progress, report_task_done) for GemBridge.",
                 panel="Core",
                 safety=("mutates-local",),
-                constraints="Stdio JSON-RPC 2.0 loop for GemBridge; logs to stderr only; 15m sliding task TTL.",
+                constraints="Stdio JSON-RPC 2.0 loop for GemBridge; logs to stderr only; 2h sliding task TTL.",
                 examples=("gmd mcp-stdio",),
             ),
             "setup": HelpMeta(

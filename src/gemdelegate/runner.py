@@ -44,6 +44,7 @@ from .task_queue import (
     fail_task,
     get_task,
     read_task_report,
+    reopen_task,
     touch_task_activity,
 )
 from .timezone import resolve_expected_country, resolve_expected_timezone, verify_timezone
@@ -175,6 +176,7 @@ class _TurnContext:
     on_task: Callable[[str, int], None] | None
     on_delta: Callable[[str], None] | None
     on_progress: Callable[[str, float, str, int | None], None] | None
+    on_session: Callable[[str], None] | None
     t0: float
 
 
@@ -190,6 +192,8 @@ def _run_turn(
     warn_workspace: bool = False,
     attempt: int = 0,
     captured_chat_url: list[str] | None = None,
+    captured_task_id: list[str] | None = None,
+    resume_task_id: str | None = None,
 ) -> AskResult:
     """Execute one Gemini turn (MCP task enqueue/poll/nudge or DOM fallback) with halt & partial-stream handling."""
     emitted_any = False
@@ -210,15 +214,66 @@ def _run_turn(
     on_dom_activity_cb: Callable[[], None] | None = None
     nudge_prompt: str | None = None
     nudge_wait_s = 0.0
+    watch_existing = False
 
     if ctx.use_mcp:
         repo_p = Path(ctx.repo_path) if ctx.repo_path else None
-        task = enqueue_task(
-            raw_prompt,
-            repo_path=repo_p,
-            workspace_roots=ctx.cfg.mcp.workspace_roots,
-            ttl_s=ctx.task_ttl_s,
-        )
+        if resume_task_id:
+            reopened = reopen_task(resume_task_id, ttl_s=ctx.task_ttl_s)
+            if reopened is None:
+                print(
+                    f"warning: task '{resume_task_id}' could not be reopened; creating a new task",
+                    file=sys.stderr,
+                )
+            elif reopened.status == "reported":
+                rep = read_task_report(reopened.task_id)
+                if rep is not None:
+                    elapsed_ms = int((time.monotonic() - ctx.t0) * 1000)
+                    effective_url = turn_chat_url or fallback_chat_url
+                    if attempt == 0 and ctx.on_start is not None:
+                        ctx.on_start(
+                            ctx.model,
+                            ctx.acquired.name,
+                            ctx.acquired.profile.type,
+                            ctx.repo_path,
+                            reopened.task_id,
+                        )
+                    if ctx.on_session is not None and effective_url and is_continuable_chat_url(effective_url):
+                        ctx.on_session(effective_url)
+                    if captured_task_id is not None and not captured_task_id:
+                        captured_task_id.append(reopened.task_id)
+                    return AskResult(
+                        response=rep.summary,
+                        model=ctx.model,
+                        profile=ctx.acquired.name,
+                        profile_type=ctx.acquired.profile.type,
+                        chat_url=effective_url,
+                        repo_path=ctx.repo_path,
+                        elapsed_ms=elapsed_ms,
+                        completed_at=_utc_iso(),
+                        outcome=rep.outcome,
+                        task_id=reopened.task_id,
+                        summary=rep.summary,
+                        changed_files=tuple(rep.changed_files),
+                        commands_run=tuple(rep.commands_run),
+                    )
+                print(
+                    f"warning: task '{reopened.task_id}' is marked reported but its report is missing; "
+                    "creating a new task",
+                    file=sys.stderr,
+                )
+            else:
+                task = reopened
+                watch_existing = True
+        if task is None:
+            task = enqueue_task(
+                raw_prompt,
+                repo_path=repo_p,
+                workspace_roots=ctx.cfg.mcp.workspace_roots,
+                ttl_s=ctx.task_ttl_s,
+            )
+        if captured_task_id is not None and (not captured_task_id or captured_task_id[-1] != task.task_id):
+            captured_task_id.append(task.task_id)
         if warn_workspace and repo_p is not None and not task.workspace_matched:
             print(
                 f"warning: repo path {repo_p} is outside configured mcp.workspace_roots",
@@ -277,11 +332,17 @@ def _run_turn(
         on_activity_check_cb = _check_progress_activity
         on_dom_activity_cb = _on_dom_activity
 
+    emitted_session_url = ""
+
     def _on_chat_url(url: str) -> None:
+        nonlocal emitted_session_url
         if not is_continuable_chat_url(url):
             return
         if captured_chat_url is not None and (not captured_chat_url or captured_chat_url[-1] != url):
             captured_chat_url.append(url)
+        if ctx.on_session is not None and url != emitted_session_url:
+            emitted_session_url = url
+            ctx.on_session(url)
         with contextlib.suppress(OSError):
             save_session(
                 ctx.acquired.name,
@@ -349,6 +410,7 @@ def _run_turn(
                 on_dom_activity=on_dom_activity_cb,
                 on_chat_url=_on_chat_url,
                 max_task_duration_s=float(ctx.cfg.limits.max_task_duration_s),
+                watch_existing=watch_existing,
                 **({"dump_dom_dir": ctx.dump_dom} if ctx.dump_dom is not None else {}),
             )
         )
@@ -440,6 +502,7 @@ def execute_ask(
     thinking_level: ThinkingLevel | None = None,
     chat_url: str | None = None,
     continue_session: bool = False,
+    resume_task_id: str | None = None,
     cli_proxy: str | None = None,
     cli_timezone: str | None = None,
     refresh_timezone: bool = False,
@@ -463,6 +526,7 @@ def execute_ask(
     on_task: Callable[[str, int], None] | None = None,
     on_delta: Callable[[str], None] | None = None,
     on_progress: Callable[[str, float, str, int | None], None] | None = None,
+    on_session: Callable[[str], None] | None = None,
 ) -> AskResult:
     t0 = time.monotonic()
     if timeout_s is not None and (not math.isfinite(timeout_s) or timeout_s <= 0):
@@ -536,11 +600,11 @@ def execute_ask(
             include_mention = True
             saved: ChatSession | None = None
 
-            if continue_session and chat_url:
+            if (continue_session or resume_task_id) and chat_url:
                 effective_chat_url = chat_url
                 is_continuation = True
                 include_mention = False
-            elif continue_session:
+            elif continue_session or resume_task_id:
                 saved = load_session(acquired.name, prepared.repo_path)
                 if saved is None:
                     raise GemdelegateError(
@@ -597,9 +661,11 @@ def execute_ask(
                 on_task=on_task,
                 on_delta=on_delta,
                 on_progress=on_progress,
+                on_session=on_session,
                 t0=t0,
             )
             captured_urls: list[str] = []
+            captured_task_ids: list[str] = []
             max_transient_retries = max(0, int(cfg.limits.transient_retries))
             transient_attempt = 0
             turn_raw_prompt = prepared.raw_prompt
@@ -612,6 +678,11 @@ def execute_ask(
             turn_include_mention = include_mention
             while True:
                 try:
+                    attempt_resume_task_id = (
+                        resume_task_id
+                        if transient_attempt == 0
+                        else (captured_task_ids[-1] if captured_task_ids else resume_task_id)
+                    )
                     result = _run_turn(
                         turn_ctx,
                         raw_prompt=turn_raw_prompt,
@@ -623,6 +694,8 @@ def execute_ask(
                         warn_workspace=(transient_attempt == 0),
                         attempt=transient_attempt,
                         captured_chat_url=captured_urls,
+                        captured_task_id=captured_task_ids,
+                        resume_task_id=attempt_resume_task_id,
                     )
                     break
                 except GemdelegateError as exc:
