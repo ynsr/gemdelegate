@@ -404,6 +404,19 @@ def build_inline_prompt(
     return "\n\n".join(sections)
 
 
+def build_nudge_prompt(task_id: str, app_mention: str = "@Gembridge") -> str:
+    """Build the generalized follow-up nudge prompt when a turn ends without report_task_done."""
+    mention = app_mention.strip() or "@Gembridge"
+    return (
+        f"Your turn ended without calling {mention} gmd__report_task_done for task_id '{task_id}'. "
+        "If the task is not finished yet (for example, you paused early, asked for confirmation, "
+        "or hit a transient tool/MCP error that may have recovered), continue and complete the remaining work now; "
+        f"otherwise—or once finished, blocked, or failed—call {mention} gmd__report_task_done "
+        f"for task_id '{task_id}' with outcome (\"completed\"|\"blocked\"|\"failed\"), "
+        "summary, changed_files, and commands_run."
+    )
+
+
 def check_gembridge_health(
     url: str,
     timeout_s: float = 2.0,

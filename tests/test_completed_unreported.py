@@ -456,3 +456,175 @@ def test_playwright_backend_missing_nudge_composer_returns_immediately_without_s
     assert ans.response == "Pre-nudge final answer"
     assert ans.chat_url == "https://gemini.google.com/app/test-no-composer"
     assert fake_page.filled == ["initial wakeup"]
+
+
+def test_build_nudge_prompt_generalizes_continuation_and_reporting() -> None:
+    from gemdelegate.task_queue import build_nudge_prompt
+
+    prompt = build_nudge_prompt("6bf2cfa97bd2b6ea", app_mention="@Gembridge")
+    assert "@Gembridge" in prompt
+    assert "6bf2cfa97bd2b6ea" in prompt
+    assert "gmd__report_task_done" in prompt
+    assert "continue and complete" in prompt
+    assert "transient tool/MCP error" in prompt
+    assert '"completed"|"blocked"|"failed"' in prompt
+
+
+def test_playwright_backend_nudge_busy_past_nudge_wait_captures_blocked_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When Gemini is actively working/calling report_task_done after nudge past nudge_wait_s, capture the report."""
+
+    class _FakeLocator:
+        def __init__(self, *, visible: bool = True, fill_log: list[str] | None = None) -> None:
+            self._visible = visible
+            self._fill_log = fill_log
+
+        @property
+        def first(self) -> _FakeLocator:
+            return self
+
+        async def wait_for(self, state: str = "visible", timeout: int = 1000) -> None:
+            if not self._visible:
+                raise RuntimeError("not visible")
+
+        async def is_visible(self) -> bool:
+            return self._visible
+
+        async def click(self) -> None:
+            return None
+
+        async def fill(self, value: str) -> None:
+            if self._fill_log is not None:
+                self._fill_log.append(value)
+
+        async def press(self, key: str) -> None:
+            return None
+
+        async def get_attribute(self, name: str) -> str | None:
+            return "en" if name == "lang" else None
+
+    class _FakePage:
+        def __init__(self) -> None:
+            self.url = "https://gemini.google.com/app/test-busy-nudge"
+            self.filled: list[str] = []
+            self.stop_visible = False
+
+        async def goto(self, url: str, **kwargs: Any) -> None:
+            return None
+
+        def locator(self, sel: str) -> _FakeLocator:
+            if sel == "html":
+                return _FakeLocator(visible=True)
+            if "composer" in sel or "contenteditable" in sel or "textbox" in sel or "rich-textarea" in sel:
+                return _FakeLocator(visible=True, fill_log=self.filled)
+            if "stop" in sel.lower():
+                return _FakeLocator(visible=self.stop_visible)
+            return _FakeLocator(visible=False)
+
+    class _FakeBrowser:
+        contexts: list[Any] = []
+
+        async def close(self) -> None:
+            return None
+
+    fake_page = _FakePage()
+    fake_browser = _FakeBrowser()
+
+    class _FakeChromium:
+        executable_path = "/usr/bin/chromium"
+
+        async def connect_over_cdp(self, ws_url: str) -> _FakeBrowser:
+            return fake_browser
+
+    class _FakePW:
+        chromium = _FakeChromium()
+
+        async def __aenter__(self) -> _FakePW:
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+    import playwright.async_api
+
+    monkeypatch.setattr(playwright.async_api, "async_playwright", lambda: _FakePW())
+    monkeypatch.setattr("gemdelegate.backend.resolve_browser_binary", lambda *a, **kw: "/usr/bin/chromium")
+    monkeypatch.setattr(
+        "gemdelegate.backend.ensure_cdp_browser",
+        lambda *a, **kw: type("Meta", (), {"ws_url": "ws://127.0.0.1:9222/devtools/browser/1"})(),
+    )
+    monkeypatch.setattr("gemdelegate.backend.ensure_ui_mode", lambda *a, **kw: asyncio.sleep(0))
+
+    async def _snap(*a: Any, **kw: Any) -> tuple[int, str]:
+        return (len(fake_page.filled), "")
+
+    async def _read_resp(_page: Any, _sel: Any, before_count: int) -> str | None:
+        if before_count == 0:
+            return "MCP server timed out with DEADLINE_EXCEEDED."
+        # After nudge is sent, Gemini is thinking/calling report_task_done with no text emitted yet
+        fake_page.stop_visible = True
+        return None
+
+    monkeypatch.setattr("gemdelegate.backend.snapshot_responses", _snap)
+    monkeypatch.setattr("gemdelegate.backend.read_new_response", _read_resp)
+
+    be = PlaywrightBackend()
+
+    async def _acquire(*a: Any, **kw: Any) -> tuple[_FakePage, bool]:
+        return (fake_page, False)
+
+    async def _noop(*a: Any, **kw: Any) -> None:
+        return None
+
+    monkeypatch.setattr(be, "_acquire_page", _acquire)
+    monkeypatch.setattr(be, "_verify_page_identity", _noop)
+    monkeypatch.setattr(be, "_check_page_state", _noop)
+
+    now_box = [100.0]
+
+    def _fake_monotonic() -> float:
+        now_box[0] += 2.5
+        return now_box[0]
+
+    monkeypatch.setattr("gemdelegate.backend.time.monotonic", _fake_monotonic)
+
+    nudge_sent_at: list[float] = []
+    dom_activity_touches = 0
+
+    def _on_dom_activity() -> None:
+        nonlocal dom_activity_touches
+        if len(fake_page.filled) >= 2:
+            dom_activity_touches += 1
+
+    def _on_poll() -> AskResponse | None:
+        if len(fake_page.filled) >= 2:
+            if not nudge_sent_at:
+                nudge_sent_at.append(now_box[0])
+            # Report lands 55s after nudge (well past nudge_wait_s=30.0, mirroring db-4487)
+            if now_box[0] - nudge_sent_at[0] >= 55.0:
+                return AskResponse(response="Blocked: MCP DEADLINE_EXCEEDED", model=None, chat_url="")
+        return None
+
+    ans = asyncio.run(
+        be.ask(
+            prompt="initial prompt",
+            profile_dir=tmp_path,
+            proxy_url="socks5://127.0.0.1:20170",
+            timezone="America/New_York",
+            model=None,
+            chat_url=None,
+            timeout_s=900.0,
+            poll_interval_ms=1,
+            settle_ms=10,
+            headed=True,
+            max_concurrency=1,
+            on_poll=_on_poll,
+            on_dom_activity=_on_dom_activity,
+            nudge_prompt="generalized nudge",
+            nudge_wait_s=30.0,
+        )
+    )
+    assert ans.response == "Blocked: MCP DEADLINE_EXCEEDED"
+    assert dom_activity_touches >= 1
+    assert fake_page.filled == ["initial prompt", "generalized nudge"]
