@@ -21,16 +21,6 @@ from .config import state_dir
 
 MAX_REPORT_SUMMARY_BYTES = 64 * 1024
 MAX_PROGRESS_SUMMARY_BYTES = 4 * 1024
-REMOTE_WORKSPACE_RULE = (
-    "If a requested CLI tool, repository file, or skill is not available in your local environment, "
-    "use the connected GemBridge MCP server tools to inspect, edit, and run commands on the remote machine workspace.\n"
-    "Use GemBridge batch tools (`workspace_spec(include=[...])`, `files_search_batch`, `files_read_batch`, "
-    "`files_patch(files=[...])`) and issue independent searches, whole-file reads, and edits in parallel per turn "
-    "to minimize round-trips and latency. "
-    "Chain dependent shell steps with `&&` and independent checks with `;`, use `job_submit(wait_sec=15)` for "
-    "commands expected to exceed 20-30s, fix all reported errors before re-running, never repeat unchanged reads "
-    "or passing checks without new edits, and never skip required verification."
-)
 _TASK_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
 
 TaskOutcome = Literal["completed", "blocked", "failed"]
@@ -398,9 +388,8 @@ def build_inline_prompt(
     app_mention: str = "@Gembridge",
     *,
     include_mention: bool = True,
-    is_continuation: bool = False,
 ) -> str:
-    """Build the inline MCP prompt with request, optional remote-workspace rule, and progress/done instructions."""
+    """Build the inline MCP prompt with request, @running-gembridge-tasks skill, and task_id."""
     header_lines: list[str] = []
     if include_mention:
         header_lines.append(app_mention.strip() or "@Gembridge")
@@ -411,14 +400,7 @@ def build_inline_prompt(
     if header_lines:
         sections.append("\n".join(header_lines))
     sections.append(prompt.strip())
-    if not is_continuation:
-        sections.append(REMOTE_WORKSPACE_RULE)
-    sections.append(
-        f'Report progress every 10 minutes via gmd__report_task_progress with task_id="{task_id}", '
-        "progress_percent (0-100), status_summary, and estimated_remaining_seconds.\n"
-        f'When finished, call gmd__report_task_done with task_id="{task_id}", '
-        'outcome ("completed"|"blocked"|"failed"), summary, changed_files, and commands_run.'
-    )
+    sections.append(f'@running-gembridge-tasks task_id="{task_id}"')
     return "\n\n".join(sections)
 
 

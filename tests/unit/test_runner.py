@@ -284,7 +284,7 @@ def test_execute_ask_mcp_pull_mode_reported_and_unreported(monkeypatch, tmp_path
         assert "@Gembridge" in sent_prompt
         assert "Implement feature" in sent_prompt
         assert "Workspace:" in sent_prompt
-        assert "gmd__report_task_done" in sent_prompt
+        assert "@running-gembridge-tasks" in sent_prompt
         assert "gmd__get_pending_task" not in sent_prompt
 
         # DOM settles without calling report_task_done -> completed_unreported
@@ -639,7 +639,7 @@ def test_execute_ask_remote_rule_ui_mode_and_timeout_marks_failed(monkeypatch, t
     import re
 
     from gemdelegate.session import load_session
-    from gemdelegate.task_queue import REMOTE_WORKSPACE_RULE, get_task, report_task_done
+    from gemdelegate.task_queue import get_task, report_task_done
 
     monkeypatch.setenv("GEMDELEGATE_CONFIG_DIR", str(tmp_path / "cfg"))
     monkeypatch.setenv("GEMDELEGATE_STATE_DIR", str(tmp_path / "state"))
@@ -662,7 +662,7 @@ def test_execute_ask_remote_rule_ui_mode_and_timeout_marks_failed(monkeypatch, t
             assert m is not None
             report_task_done(m.group(1), outcome="completed", summary="ok")
 
-        # 1. Initial turn appends remote-workspace rule, forwards ui_mode="chat"
+        # 1. Initial turn appends @running-gembridge-tasks skill, forwards ui_mode="chat"
         fb = FakeBackend(chunks=["DOM"], on_ask=_auto_report)
         res = execute_ask(
             cfg,
@@ -675,14 +675,15 @@ def test_execute_ask_remote_rule_ui_mode_and_timeout_marks_failed(monkeypatch, t
         )
         assert res.status == "ok"
         assert fb.calls[0]["ui_mode"] == "chat"
-        assert REMOTE_WORKSPACE_RULE in fb.calls[0]["prompt"]
+        assert "@running-gembridge-tasks" in fb.calls[0]["prompt"]
+        assert "files_search_batch" not in fb.calls[0]["prompt"]
         assert "No human approvals are needed." not in fb.calls[0]["prompt"]
 
         saved = load_session("mcp4", str(tmp_path))
         assert saved is not None
         assert saved.ui_mode == "chat"
 
-        # 2. --continue without ui_mode reuses saved.ui_mode="chat" and omits remote-workspace rule
+        # 2. --continue without ui_mode reuses saved.ui_mode="chat" and keeps @running-gembridge-tasks
         fb2 = FakeBackend(chunks=["DOM"], on_ask=_auto_report)
         execute_ask(
             cfg,
@@ -694,7 +695,8 @@ def test_execute_ask_remote_rule_ui_mode_and_timeout_marks_failed(monkeypatch, t
             hub_transport=hub_ok,
         )
         assert fb2.calls[0]["ui_mode"] == "chat"
-        assert REMOTE_WORKSPACE_RULE not in fb2.calls[0]["prompt"]
+        assert "@running-gembridge-tasks" in fb2.calls[0]["prompt"]
+        assert "files_search_batch" not in fb2.calls[0]["prompt"]
 
         # 3. RESPONSE_TIMEOUT marks task failed
         captured_tid: list[str] = []
@@ -924,7 +926,7 @@ def test_execute_ask_persists_chat_url_and_retries_with_continue_on_transient_er
 
     from gemdelegate.backend import AskResponse
     from gemdelegate.session import load_session
-    from gemdelegate.task_queue import REMOTE_WORKSPACE_RULE, get_task, report_task_done
+    from gemdelegate.task_queue import get_task, report_task_done
 
     monkeypatch.setenv("GEMDELEGATE_CONFIG_DIR", str(tmp_path / "cfg"))
     monkeypatch.setenv("GEMDELEGATE_STATE_DIR", str(tmp_path / "state"))
@@ -975,10 +977,10 @@ def test_execute_ask_persists_chat_url_and_retries_with_continue_on_transient_er
         assert len(fb.calls) == 2
         # Attempt 1 was initial turn; attempt 2 retried in the SAME chat_url with --continue semantics
         assert fb.calls[0]["is_continuation"] is False
-        assert REMOTE_WORKSPACE_RULE in fb.calls[0]["prompt"]
+        assert "@running-gembridge-tasks" in fb.calls[0]["prompt"]
         assert fb.calls[1]["is_continuation"] is True
         assert fb.calls[1]["chat_url"] == "https://gemini.google.com/app/persist123"
-        assert REMOTE_WORKSPACE_RULE not in fb.calls[1]["prompt"]
+        assert "@running-gembridge-tasks" in fb.calls[1]["prompt"]
         assert "@Gembridge" not in fb.calls[1]["prompt"]
         # Failed attempt 1 task was marked failed; session was persisted
         rec0 = get_task(captured_tids[0])

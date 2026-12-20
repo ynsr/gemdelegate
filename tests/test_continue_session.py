@@ -233,7 +233,7 @@ class TestContinueRunnerAndCli:
         assert be2.calls[0]["is_continuation"] is True
         assert "@Gembridge" not in be2.calls[0]["prompt"]
         assert "second task" in be2.calls[0]["prompt"]
-        assert "gmd__report_task_done" in be2.calls[0]["prompt"]
+        assert "@running-gembridge-tasks" in be2.calls[0]["prompt"]
         assert "gmd__get_pending_task" not in be2.calls[0]["prompt"]
 
     def test_cli_continue_flag_accepted_with_chat_url(
