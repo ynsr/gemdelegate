@@ -37,6 +37,7 @@ from .task_queue import (
     TaskRecord,
     TaskReport,
     build_inline_prompt,
+    build_nudge_prompt,
     cancel_task,
     check_gembridge_health,
     enqueue_task,
@@ -231,11 +232,7 @@ def _run_turn(
             include_mention=include_mention,
         )
         if ctx.cfg.mcp.nudge_enabled and not ctx.no_nudge:
-            mention = ctx.cfg.mcp.app_mention.strip() or "@Gembridge"
-            nudge_prompt = (
-                f"Please call {mention} gmd__report_task_done for task_id '{task.task_id}' "
-                "now with your outcome and summary."
-            )
+            nudge_prompt = build_nudge_prompt(task.task_id, app_mention=ctx.cfg.mcp.app_mention)
             nudge_wait_s = ctx.cfg.mcp.nudge_wait_s
 
         last_seen_progress_count = 0

@@ -1266,7 +1266,7 @@ def test_ask_page_load_timeout_skip_goto_and_stop_on_timeout(monkeypatch, tmp_pa
 
 
 def test_backend_sliding_watchdog_and_nudge_cap(monkeypatch, tmp_path):
-    """on_activity_check slides deadline before nudge, but nudged=True caps deadline to nudge_wait_s."""
+    """on_activity_check slides deadline before/after nudge; idle post-nudge exits at nudge_wait_s."""
     import time
     import types
 
@@ -1395,7 +1395,20 @@ def test_backend_sliding_watchdog_and_nudge_cap(monkeypatch, tmp_path):
     assert res.response == "ok"
     assert polls["n"] == 4
 
-    # 2. Once nudged=True, on_activity_check returning True MUST NOT expand deadline past nudge_wait_s
+    # 2. Once nudged=True and Gemini stays completely idle (no new reply, not busy, no activity),
+    # the loop exits promptly at nudge_wait_s and returns the pre-nudge reply.
+    read_calls = {"n": 0}
+    monkeypatch.setattr(
+        backend_mod,
+        "snapshot_responses",
+        lambda *a, **kw: asyncio.sleep(0, result=(1 if read_calls["n"] > 0 else 0, "")),
+    )
+
+    async def _read_idle_after_nudge(_page, _sel, before_cnt: int):
+        read_calls["n"] += 1
+        return "static response" if before_cnt == 0 else None
+
+    monkeypatch.setattr(backend_mod, "read_new_response", _read_idle_after_nudge)
     t0 = time.monotonic()
     res2 = asyncio.run(
         be.ask(
@@ -1405,20 +1418,64 @@ def test_backend_sliding_watchdog_and_nudge_cap(monkeypatch, tmp_path):
             timezone="UTC",
             model=None,
             chat_url=None,
-            timeout_s=0.5,
+            timeout_s=6.0,
             poll_interval_ms=10,
             settle_ms=10,
             headed=True,
             max_concurrency=1,
             on_poll=lambda: None,
-            on_activity_check=lambda: True,
+            on_activity_check=lambda: False,
             nudge_prompt="please report",
             nudge_wait_s=0.05,
         )
     )
     elapsed = time.monotonic() - t0
     assert res2.response == "static response"
-    assert elapsed < 4.5
+    assert elapsed < 5.0
+
+    # 3. Once nudged=True and Gemini reports activity (e.g. progress heartbeat), deadline extends
+    # past nudge_wait_s so a delayed report_task_done is captured instead of returning unreported.
+    read_calls["n"] = 0
+    post_polls = {"n": 0}
+    nudged_flag = {"sent": False}
+
+    async def _read_track_nudge(_page, _sel, before_cnt: int):
+        read_calls["n"] += 1
+        if before_cnt > 0:
+            nudged_flag["sent"] = True
+            return None
+        return "static response"
+
+    monkeypatch.setattr(backend_mod, "read_new_response", _read_track_nudge)
+
+    def _on_poll_delayed() -> AskResponse | None:
+        if nudged_flag["sent"]:
+            post_polls["n"] += 1
+            if post_polls["n"] >= 6:
+                return AskResponse(response="blocked after nudge", model=None, chat_url="https://gemini.google.com/app")
+        return None
+
+    res3 = asyncio.run(
+        be.ask(
+            prompt="hi",
+            profile_dir=tmp_path,
+            proxy_url="socks5://127.0.0.1:1080",
+            timezone="UTC",
+            model=None,
+            chat_url=None,
+            timeout_s=6.0,
+            poll_interval_ms=15,
+            settle_ms=10,
+            headed=True,
+            max_concurrency=1,
+            on_poll=_on_poll_delayed,
+            on_activity_check=lambda: nudged_flag["sent"],
+            nudge_prompt="please report",
+            nudge_wait_s=0.05,
+        )
+    )
+    assert res3.response == "blocked after nudge"
+    assert post_polls["n"] >= 6
 
 
 def test_is_transient_ui_error_classifier() -> None:
