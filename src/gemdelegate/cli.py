@@ -52,6 +52,7 @@ from .output import (
     emit_stream_delta,
     emit_stream_done,
     emit_stream_progress,
+    emit_stream_session,
     emit_stream_start,
     emit_stream_task,
     resolve_output_format,
@@ -175,6 +176,13 @@ def ask_cmd(
             ),
         ),
     ] = False,
+    resume_task_id: Annotated[
+        str | None,
+        typer.Option(
+            "--resume-task-id",
+            help="Resume watching an existing MCP task ID on a continued session before prompting",
+        ),
+    ] = None,
     proxy: Annotated[str | None, typer.Option("--proxy", help="Proxy URL override")] = None,
     timezone: Annotated[str | None, typer.Option("--timezone", help="Expected IANA timezone")] = None,
     refresh_timezone: Annotated[bool, typer.Option("--refresh-timezone", help="Bypass GeoIP timezone cache")] = False,
@@ -261,6 +269,10 @@ def ask_cmd(
                 fmt=fmt,
             )
 
+    def _on_session(url: str) -> None:
+        if stream:
+            emit_stream_session(url, fmt=fmt)
+
     result = execute_ask(
         cfg,
         prompt_arg=prompt,
@@ -272,6 +284,7 @@ def ask_cmd(
         cli_model=model,
         chat_url=chat_url,
         continue_session=continue_session,
+        resume_task_id=resume_task_id,
         cli_proxy=proxy,
         cli_timezone=timezone,
         refresh_timezone=refresh_timezone,
@@ -291,6 +304,7 @@ def ask_cmd(
         on_task=_on_task if stream else None,
         on_delta=_on_delta if stream else None,
         on_progress=_on_progress if stream else None,
+        on_session=_on_session if stream else None,
     )
     if stream:
         emit_stream_done(result, fmt=fmt)

@@ -34,13 +34,14 @@ class ReplyStability:
         self._stable_count = 0
         self._last_sample_at = None
 
-    def observe(self, text: str, *, busy: bool, now: float) -> bool:
+    def observe(self, text: str, *, busy: bool, now: float, allow_empty: bool = False) -> bool:
         candidate = text.strip()
-        if busy or not candidate:
+        if busy or (not candidate and not allow_empty):
             self.reset()
             return False
-        if candidate != self._last_text:
-            self._last_text = candidate
+        token = candidate if candidate else "__EMPTY__"
+        if token != self._last_text:
+            self._last_text = token
             self._stable_count = 1
             self._last_sample_at = now
             return self._stable_count >= self.required_samples

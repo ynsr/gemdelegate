@@ -75,6 +75,23 @@ def emit_stream_task(
         out.flush()
 
 
+def emit_stream_session(
+    chat_url: str,
+    *,
+    fmt: str,
+    stdout: TextIO | None = None,
+) -> None:
+    out = stdout or sys.stdout
+    if fmt == "jsonl" and chat_url:
+        payload = {
+            "type": "session",
+            "chat_url": chat_url,
+            "observed_at": _utc_now(),
+        }
+        out.write(json.dumps(payload) + "\n")
+        out.flush()
+
+
 def emit_stream_delta(delta: str, *, seq: int, fmt: str, stdout: TextIO | None = None) -> None:
     out = stdout or sys.stdout
     if fmt == "jsonl":

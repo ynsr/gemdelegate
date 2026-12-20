@@ -49,7 +49,7 @@ class TaskRecord(pydantic.BaseModel):
     workspace_hint: str = ""
     workspace_matched: bool = False
     created_at: float
-    ttl_s: int = 900
+    ttl_s: int = 7200
     expires_at: float
     last_activity_at: float | None = None
     status: TaskStatus = "pending"
@@ -156,7 +156,7 @@ def enqueue_task(
     *,
     repo_path: Path | None,
     workspace_roots: dict[str, str],
-    ttl_s: int = 900,
+    ttl_s: int = 7200,
     now: float | None = None,
 ) -> TaskRecord:
     """Create and persist a pending task under state_dir()/tasks."""
@@ -250,6 +250,39 @@ def touch_task_activity(task_id: str, *, now: float | None = None) -> bool:
         rec.expires_at = max(rec.expires_at, ts + max(1, int(rec.ttl_s)))
         _write_record(task_path, rec)
         return True
+
+
+def reopen_task(
+    task_id: str,
+    *,
+    ttl_s: int = 7200,
+    now: float | None = None,
+) -> TaskRecord | None:
+    """Re-activate a pending/failed task for watch-first recovery, or return already-reported record.
+
+    Returns None if task_id is invalid, missing, or cancelled.
+    """
+    try:
+        task_path, lock_path = _task_paths(task_id)
+    except ValueError:
+        return None
+    ts = time.time() if now is None else float(now)
+    effective_ttl = max(1, int(ttl_s))
+    with FileLock(str(lock_path), timeout=10.0):
+        rec = _read_record(task_path)
+        if rec is None or rec.status == "cancelled":
+            return None
+        if rec.status == "reported":
+            return rec
+        new_ttl = max(int(rec.ttl_s), effective_ttl)
+        rec.status = "pending"
+        rec.failed_at = None
+        rec.fail_reason = ""
+        rec.ttl_s = new_ttl
+        rec.last_activity_at = ts
+        rec.expires_at = max(rec.expires_at, ts + new_ttl)
+        _write_record(task_path, rec)
+        return rec
 
 
 def fail_task(
