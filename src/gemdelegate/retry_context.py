@@ -45,15 +45,21 @@ _GMD_HINT_LINE_RE = re.compile(r"^\s*Hint:\s+\S")
 _GMD_RERUN_TRACEBACK_RE = re.compile(r"^\s*re-run with -v for a traceback\.?\s*$", re.IGNORECASE)
 _GMD_TTY_FOOTER_RE = re.compile(r"^\s*\[profile=[^\]]+\s+elapsed=\d+ms\]\s*$")
 
-_PW_OBJECTS = (
-    "Page|Locator|Frame|ElementHandle|JSHandle|Browser|BrowserContext|BrowserType|"
-    "CDPSession|APIRequestContext|Mouse|Keyboard|Touchscreen|Route|Request|Response|"
+_PW_SPECIFIC_OBJECTS = (
+    "Page|Locator|Frame|Browser|BrowserContext|BrowserType|"
+    "CDPSession|ElementHandle|JSHandle|APIRequestContext"
+)
+_PW_GENERIC_OBJECTS = (
+    "Mouse|Keyboard|Touchscreen|Route|Request|Response|"
     "Dialog|FileChooser|Download|WebSocket|Worker"
 )
+_PW_ALL_OBJECTS = f"{_PW_SPECIFIC_OBJECTS}|{_PW_GENERIC_OBJECTS}"
 _PW_API_ERROR_RE = re.compile(
-    rf"^\s*(?:[-*•>]\s*)?(?:(?:playwright\.(?:_impl\.)?(?:_errors|sync_api|async_api)\.)?"
-    rf"(?:TimeoutError|Error|TargetClosedError):\s*)?"
-    rf"(?:{_PW_OBJECTS})\.[A-Za-z_][A-Za-z0-9_]*:\s+.+"
+    rf"^\s*(?:[-*•>]\s*)?(?:"
+    rf"(?:playwright\.(?:_impl\.)?(?:_errors|sync_api|async_api)\.)?"
+    rf"(?:TimeoutError|Error|TargetClosedError):\s*(?:{_PW_ALL_OBJECTS})\.[A-Za-z_][A-Za-z0-9_]*:\s+.+|"
+    rf"(?:{_PW_SPECIFIC_OBJECTS})\.[A-Za-z_][A-Za-z0-9_]*:\s+.+"
+    rf")"
 )
 _PW_EXCEPTION_LINE_RE = re.compile(
     r"^\s*(?:[-*•>]\s*)?(?:"
@@ -223,10 +229,10 @@ def _is_host_error_line(line: str) -> bool:
     )
 
 
-def _is_call_log_continuation(line: str) -> bool:
+def _is_call_log_continuation(line: str, *, allow_indented: bool = True) -> bool:
     if _PW_CALL_LOG_ENTRY_RE.match(line):
         return True
-    if line.startswith(("  ", "\t")) and line.strip():
+    if allow_indented and line.startswith(("  ", "\t")) and line.strip():
         return True
     return False
 
@@ -297,7 +303,7 @@ def _filter_host_error_blocks(text: str) -> tuple[str, bool]:
                 j = i
                 while j < len(lines) and not lines[j].strip():
                     j += 1
-                if j < len(lines) and _is_call_log_continuation(lines[j]):
+                if j < len(lines) and _is_call_log_continuation(lines[j], allow_indented=(j == i)):
                     i = j + 1
                 else:
                     break

@@ -153,3 +153,37 @@ class TestSanitizeContinuePrompt:
     def test_preserves_legitimate_prose_mentioning_playwright_or_codes(self) -> None:
         prose = "Now add a unit test covering Page.goto timeouts and INTERNAL_ERROR handling in retry_context.py."
         assert sanitize_continue_prompt(prose) == prose
+
+
+def test_preserves_bare_generic_object_method_errors() -> None:
+    prompt = (
+        "Continue fixing the backend.\n"
+        "Page.goto: Timeout 30000ms exceeded.\n"
+        "TimeoutError: Response.finished: Timeout 30000ms exceeded.\n"
+        "Worker.process: database connection refused\n"
+        "Response.status: expected 200, got 500\n"
+    )
+    out = sanitize_continue_prompt(prompt)
+    assert "Page.goto:" not in out
+    assert "TimeoutError: Response.finished:" not in out
+    assert "Worker.process: database connection refused" in out
+    assert "Response.status: expected 200, got 500" in out
+
+
+def test_call_log_blank_line_does_not_swallow_indented_content() -> None:
+    prompt = (
+        "Continue fixing the parser.\n"
+        "Call log:\n"
+        "\n"
+        "  - waiting for locator('div')\n"
+        "    some wrapped detail\n"
+        "\n"
+        "    def user_code():\n"
+        "        return 42\n"
+    )
+    out = sanitize_continue_prompt(prompt)
+    assert "Call log:" not in out
+    assert "waiting for locator" not in out
+    assert "some wrapped detail" not in out
+    assert "    def user_code():" in out
+    assert "        return 42" in out

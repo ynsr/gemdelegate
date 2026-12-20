@@ -56,6 +56,13 @@ def _read_prompt_text(
     )
 
 
+def format_dom_prompt(raw: str, repo_path: str | None) -> str:
+    """Format a raw prompt with the @Gemdelegate repo-path prefix when repo_path is set."""
+    if repo_path is None:
+        return raw
+    return f"@Gemdelegate  Repo path is: {repo_path}\n{raw}"
+
+
 def prepare_prompt(
     prompt_arg: str | None,
     *,
@@ -77,5 +84,5 @@ def prepare_prompt(
     if no_prefix:
         return PreparedPrompt(raw_prompt=raw, final_prompt=raw, repo_path=None)
     resolved_repo = str((repo_path or cwd or Path.cwd()).expanduser().resolve())
-    formatted = f"@Gemdelegate  Repo path is: {resolved_repo}\n{raw}"
+    formatted = format_dom_prompt(raw, resolved_repo)
     return PreparedPrompt(raw_prompt=raw, final_prompt=formatted, repo_path=resolved_repo)
