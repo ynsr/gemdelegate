@@ -14,7 +14,7 @@ from typer.testing import CliRunner
 from gemdelegate.backend import AskResponse, FakeBackend, PlaywrightBackend
 from gemdelegate.cli import app
 from gemdelegate.config import Config, McpConfig, ProfileConfig, save_config
-from gemdelegate.errors import EXIT_COMPLETED_UNREPORTED
+from gemdelegate.errors import EXIT_COMPLETED_UNREPORTED, GemdelegateError
 from gemdelegate.model_match import ReplyStability, excerpt_text
 from gemdelegate.runner import execute_ask
 
@@ -627,4 +627,371 @@ def test_playwright_backend_nudge_busy_past_nudge_wait_captures_blocked_report(
     )
     assert ans.response == "Blocked: MCP DEADLINE_EXCEEDED"
     assert dom_activity_touches >= 1
+    assert fake_page.filled == ["initial prompt", "generalized nudge"]
+
+
+def _setup_nudge_backend_harness(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    chat_url: str,
+    read_resp: Any,
+    clock_step: float = 2.5,
+) -> tuple[PlaywrightBackend, Any, list[float]]:
+    """Shared deterministic PlaywrightBackend harness for post-nudge edge-case tests."""
+
+    class _FakeLocator:
+        def __init__(
+            self,
+            *,
+            visible: bool = True,
+            fill_log: list[str] | None = None,
+            on_fill: Any = None,
+        ) -> None:
+            self._visible = visible
+            self._fill_log = fill_log
+            self._on_fill = on_fill
+
+        @property
+        def first(self) -> _FakeLocator:
+            return self
+
+        async def wait_for(self, state: str = "visible", timeout: int = 1000) -> None:
+            if not self._visible:
+                raise RuntimeError("not visible")
+
+        async def is_visible(self) -> bool:
+            return self._visible
+
+        async def click(self) -> None:
+            return None
+
+        async def fill(self, value: str) -> None:
+            if self._fill_log is not None:
+                self._fill_log.append(value)
+                if self._on_fill is not None:
+                    self._on_fill()
+
+        async def press(self, key: str) -> None:
+            return None
+
+        async def get_attribute(self, name: str) -> str | None:
+            return "en" if name == "lang" else None
+
+    class _FakePage:
+        def __init__(self) -> None:
+            self.url = "https://gemini.google.com/app"
+            self.filled: list[str] = []
+            self.stop_visible = False
+            self.gotos: list[str] = []
+
+        def _promote_url(self) -> None:
+            self.url = chat_url
+
+        async def goto(self, url: str, **kwargs: Any) -> None:
+            self.gotos.append(url)
+            self.url = url
+            self.stop_visible = False
+
+        def locator(self, sel: str) -> _FakeLocator:
+            if sel == "html":
+                return _FakeLocator(visible=True)
+            if "composer" in sel or "contenteditable" in sel or "textbox" in sel or "rich-textarea" in sel:
+                return _FakeLocator(visible=True, fill_log=self.filled, on_fill=self._promote_url)
+            if "stop" in sel.lower():
+                return _FakeLocator(visible=self.stop_visible)
+            return _FakeLocator(visible=False)
+
+    class _FakeBrowser:
+        contexts: list[Any] = []
+
+        async def close(self) -> None:
+            return None
+
+    fake_page = _FakePage()
+    fake_browser = _FakeBrowser()
+
+    class _FakeChromium:
+        executable_path = "/usr/bin/chromium"
+
+        async def connect_over_cdp(self, ws_url: str) -> _FakeBrowser:
+            return fake_browser
+
+    class _FakePW:
+        chromium = _FakeChromium()
+
+        async def __aenter__(self) -> _FakePW:
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+    import playwright.async_api
+
+    monkeypatch.setattr(playwright.async_api, "async_playwright", lambda: _FakePW())
+    monkeypatch.setattr("gemdelegate.backend.resolve_browser_binary", lambda *a, **kw: "/usr/bin/chromium")
+    monkeypatch.setattr(
+        "gemdelegate.backend.ensure_cdp_browser",
+        lambda *a, **kw: type("Meta", (), {"ws_url": "ws://127.0.0.1:9222/devtools/browser/1"})(),
+    )
+    monkeypatch.setattr("gemdelegate.backend.ensure_ui_mode", lambda *a, **kw: asyncio.sleep(0))
+
+    async def _snap(*a: Any, **kw: Any) -> tuple[int, str]:
+        return (len(fake_page.filled), "")
+
+    async def _snap_act(*a: Any, **kw: Any) -> int:
+        return 0
+
+    async def _act_fp(*a: Any, **kw: Any) -> str:
+        return ""
+
+    monkeypatch.setattr("gemdelegate.backend.snapshot_responses", _snap)
+    monkeypatch.setattr("gemdelegate.backend.snapshot_activity_containers", _snap_act)
+    monkeypatch.setattr("gemdelegate.backend.read_response_activity_fingerprint", _act_fp)
+    monkeypatch.setattr("gemdelegate.backend.read_new_response", read_resp)
+
+    be = PlaywrightBackend()
+
+    async def _acquire(*a: Any, **kw: Any) -> tuple[Any, bool]:
+        return (fake_page, False)
+
+    async def _noop(*a: Any, **kw: Any) -> None:
+        return None
+
+    monkeypatch.setattr(be, "_acquire_page", _acquire)
+    monkeypatch.setattr(be, "_verify_page_identity", _noop)
+    monkeypatch.setattr(be, "_check_page_state", _noop)
+
+    now_box = [100.0]
+
+    def _fake_monotonic() -> float:
+        now_box[0] += clock_step
+        return now_box[0]
+
+    monkeypatch.setattr("gemdelegate.backend.time.monotonic", _fake_monotonic)
+    return be, fake_page, now_box
+
+
+def test_playwright_backend_nudge_idle_after_busy_falls_back_to_pre_nudge_reply(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If busy flickers briefly after nudge then goes idle with no text/report, fall back after nudge_wait_s."""
+    post_nudge_reads = 0
+
+    async def _read_resp(page: Any, _sel: Any, before_count: int) -> str | None:
+        nonlocal post_nudge_reads
+        if before_count == 0:
+            return "Initial pre-nudge answer."
+        post_nudge_reads += 1
+        # Flicker stop button on first post-nudge tick only, then stay idle with no text
+        page.stop_visible = post_nudge_reads == 1
+        return None
+
+    be, fake_page, now_box = _setup_nudge_backend_harness(
+        monkeypatch,
+        chat_url="https://gemini.google.com/app/test-idle-after-busy",
+        read_resp=_read_resp,
+    )
+    notified_urls: list[str] = []
+
+    ans = asyncio.run(
+        be.ask(
+            prompt="initial prompt",
+            profile_dir=tmp_path,
+            proxy_url="socks5://127.0.0.1:20170",
+            timezone="America/New_York",
+            model=None,
+            chat_url=None,
+            timeout_s=900.0,
+            poll_interval_ms=1,
+            settle_ms=10,
+            headed=True,
+            max_concurrency=1,
+            on_poll=lambda: None,
+            on_chat_url=notified_urls.append,
+            nudge_prompt="generalized nudge",
+            nudge_wait_s=30.0,
+        )
+    )
+    assert ans.response == "Initial pre-nudge answer."
+    assert fake_page.filled == ["initial prompt", "generalized nudge"]
+    assert notified_urls == ["https://gemini.google.com/app/test-idle-after-busy"]
+    # Must exit shortly after nudge_wait_s (30s), nowhere near timeout_s (900s)
+    assert now_box[0] < 300.0
+
+
+def test_playwright_backend_hard_deadline_enforced_during_idle_post_nudge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """max_task_duration_s must raise RESPONSE_TIMEOUT even if it expires during the idle post-nudge window."""
+
+    async def _read_resp(_page: Any, _sel: Any, before_count: int) -> str | None:
+        if before_count == 0:
+            return "Pre-nudge reply."
+        return None
+
+    be, _fake_page, _now_box = _setup_nudge_backend_harness(
+        monkeypatch,
+        chat_url="https://gemini.google.com/app/test-hard-deadline-nudge",
+        read_resp=_read_resp,
+    )
+    notified_urls: list[str] = []
+
+    with pytest.raises(GemdelegateError) as exc_info:
+        asyncio.run(
+            be.ask(
+                prompt="initial prompt",
+                profile_dir=tmp_path,
+                proxy_url="socks5://127.0.0.1:20170",
+                timezone="America/New_York",
+                model=None,
+                chat_url=None,
+                timeout_s=900.0,
+                max_task_duration_s=30.0,
+                poll_interval_ms=1,
+                settle_ms=10,
+                headed=True,
+                max_concurrency=1,
+                on_poll=lambda: None,
+                on_chat_url=notified_urls.append,
+                nudge_prompt="generalized nudge",
+                nudge_wait_s=120.0,
+            )
+        )
+    assert exc_info.value.code == "RESPONSE_TIMEOUT"
+    assert "max_task_duration_s" in exc_info.value.message
+    assert notified_urls == ["https://gemini.google.com/app/test-hard-deadline-nudge"]
+
+
+def test_playwright_backend_late_on_poll_captured_on_stability_settle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A report arriving right as stability settles must be captured without sending a nudge."""
+
+    async def _read_resp(_page: Any, _sel: Any, before_count: int) -> str | None:
+        return "Finished work."
+
+    be, fake_page, _now_box = _setup_nudge_backend_harness(
+        monkeypatch,
+        chat_url="https://gemini.google.com/app/test-late-settle",
+        read_resp=_read_resp,
+    )
+    # First 2 polls are top-of-loop checks during the 2 ticks needed for stability to settle;
+    # the 3rd call is the stability-settle re-check right before nudging.
+    poll_calls = 0
+
+    def _on_poll() -> AskResponse | None:
+        nonlocal poll_calls
+        poll_calls += 1
+        if poll_calls == 3:
+            return AskResponse(response="Captured on settle", model=None, chat_url="")
+        return None
+
+    ans = asyncio.run(
+        be.ask(
+            prompt="initial prompt",
+            profile_dir=tmp_path,
+            proxy_url="socks5://127.0.0.1:20170",
+            timezone="America/New_York",
+            model=None,
+            chat_url=None,
+            timeout_s=60.0,
+            poll_interval_ms=1,
+            settle_ms=10,
+            headed=True,
+            max_concurrency=1,
+            on_poll=_on_poll,
+            nudge_prompt="generalized nudge",
+            nudge_wait_s=30.0,
+        )
+    )
+    assert ans.response == "Captured on settle"
+    assert fake_page.filled == ["initial prompt"]
+
+
+def test_playwright_backend_late_on_poll_captured_on_loop_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A report arriving on the final post-loop on_poll() re-check must be captured."""
+
+    async def _read_resp(_page: Any, _sel: Any, before_count: int) -> str | None:
+        if before_count == 0:
+            return "Pre-nudge reply."
+        return None
+
+    be, fake_page, _now_box = _setup_nudge_backend_harness(
+        monkeypatch,
+        chat_url="https://gemini.google.com/app/test-late-exit",
+        read_resp=_read_resp,
+    )
+
+    def _on_poll() -> AskResponse | None:
+        # With nudge_wait_s=0.0, the while loop exits immediately after sending the nudge,
+        # so the first post-nudge on_poll() call is guaranteed to be the post-loop re-check.
+        if len(fake_page.filled) >= 2:
+            return AskResponse(response="Captured on loop exit", model=None, chat_url="")
+        return None
+
+    ans = asyncio.run(
+        be.ask(
+            prompt="initial prompt",
+            profile_dir=tmp_path,
+            proxy_url="socks5://127.0.0.1:20170",
+            timezone="America/New_York",
+            model=None,
+            chat_url=None,
+            timeout_s=60.0,
+            poll_interval_ms=1,
+            settle_ms=10,
+            headed=True,
+            max_concurrency=1,
+            on_poll=_on_poll,
+            nudge_prompt="generalized nudge",
+            nudge_wait_s=0.0,
+        )
+    )
+    assert ans.response == "Captured on loop exit"
+    assert fake_page.filled == ["initial prompt", "generalized nudge"]
+
+
+def test_playwright_backend_post_nudge_reload_and_recover(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After nudge activity times out, _reload_and_recover recovers a non-busy reloaded reply."""
+    chat_url = "https://gemini.google.com/app/test-post-nudge-reload"
+
+    async def _read_resp(page: Any, _sel: Any, before_count: int) -> str | None:
+        if before_count == 0:
+            return "Initial reply."
+        if chat_url in page.gotos:
+            return "Recovered post-nudge reply."
+        # Stay busy after nudge until timeout_s expires so reload recovery runs
+        page.stop_visible = True
+        return None
+
+    be, fake_page, _now_box = _setup_nudge_backend_harness(
+        monkeypatch,
+        chat_url=chat_url,
+        read_resp=_read_resp,
+    )
+
+    ans = asyncio.run(
+        be.ask(
+            prompt="initial prompt",
+            profile_dir=tmp_path,
+            proxy_url="socks5://127.0.0.1:20170",
+            timezone="America/New_York",
+            model=None,
+            chat_url=None,
+            timeout_s=60.0,
+            poll_interval_ms=1,
+            settle_ms=10,
+            headed=True,
+            max_concurrency=1,
+            on_poll=lambda: None,
+            nudge_prompt="generalized nudge",
+            nudge_wait_s=30.0,
+        )
+    )
+    assert ans.response == "Recovered post-nudge reply."
+    assert fake_page.gotos[-1] == chat_url
     assert fake_page.filled == ["initial prompt", "generalized nudge"]

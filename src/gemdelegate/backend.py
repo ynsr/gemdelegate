@@ -1082,6 +1082,7 @@ class PlaywrightBackend(GeminiBackend):
                 saw_response = False
                 nudged = False
                 nudge_activity_seen = False
+                post_nudge_idle_deadline: float | None = None
                 reloaded_once = False
                 stability = ReplyStability()
 
@@ -1135,7 +1136,24 @@ class PlaywrightBackend(GeminiBackend):
                     reloaded_latest = await read_new_response(page, self.selectors.response_container, before_count)
                     return None, reloaded_latest
 
+                def _record_activity(
+                    now: float,
+                    *,
+                    touch_dom: bool = True,
+                    update_last_change: bool = True,
+                ) -> None:
+                    nonlocal deadline, last_change, nudge_activity_seen, post_nudge_idle_deadline
+                    if update_last_change:
+                        last_change = now
+                    if nudged:
+                        nudge_activity_seen = True
+                        post_nudge_idle_deadline = None
+                    deadline = max(deadline, now + timeout_s)
+                    if touch_dom and on_dom_activity is not None:
+                        on_dom_activity()
+
                 while time.monotonic() < deadline and (hard_deadline is None or time.monotonic() < hard_deadline):
+                    activity_this_tick = False
                     await self._check_page_state(page, http_statuses)
                     _notify_chat_url()
                     if on_poll is not None and (early := on_poll()) is not None:
@@ -1145,9 +1163,8 @@ class PlaywrightBackend(GeminiBackend):
                             chat_url=early.chat_url or locked_chat_url or page.url,
                         )
                     if on_activity_check is not None and on_activity_check():
-                        if nudged:
-                            nudge_activity_seen = True
-                        deadline = time.monotonic() + timeout_s
+                        activity_this_tick = True
+                        _record_activity(time.monotonic(), touch_dom=False, update_last_change=False)
                     if not _on_expected_chat():
                         stability.reset()
                         await asyncio.sleep(poll_interval_ms / 1000.0)
@@ -1160,24 +1177,16 @@ class PlaywrightBackend(GeminiBackend):
                     if len(current_text) > len(emitted):
                         delta = current_text[len(emitted) :]
                         emitted = current_text
-                        last_change = time.monotonic()
-                        if nudged:
-                            nudge_activity_seen = True
-                        deadline = last_change + timeout_s
-                        if on_dom_activity is not None:
-                            on_dom_activity()
+                        activity_this_tick = True
+                        _record_activity(time.monotonic())
                         if on_delta is not None and not is_transient_ui_error(current_text):
                             on_delta(delta)
                     else:
                         act_fp = await read_response_activity_fingerprint(page, before_activity_count)
                         if act_fp and act_fp != last_activity_fp:
                             last_activity_fp = act_fp
-                            last_change = time.monotonic()
-                            if nudged:
-                                nudge_activity_seen = True
-                            deadline = last_change + timeout_s
-                            if on_dom_activity is not None:
-                                on_dom_activity()
+                            activity_this_tick = True
+                            _record_activity(time.monotonic())
 
                     generating = await self._any_visible_now(page, self.selectors.stop_button)
                     tool_active = await self._any_visible_now(page, self.selectors.tool_activity_indicator)
@@ -1189,19 +1198,20 @@ class PlaywrightBackend(GeminiBackend):
                     else:
                         card_visible = await self._any_visible_now(page, self.selectors.approval_card)
                     if card_visible and approval_tracker is not None:
-                        last_change = time.monotonic()
-                        if nudged:
-                            nudge_activity_seen = True
-                        deadline = last_change + timeout_s
-                        if on_dom_activity is not None:
-                            on_dom_activity()
+                        activity_this_tick = True
+                        _record_activity(time.monotonic())
                     busy = generating or tool_active or card_visible
-                    if nudged and busy and not nudge_activity_seen:
-                        nudge_activity_seen = True
-                        last_change = time.monotonic()
-                        deadline = max(deadline, last_change + timeout_s)
-                        if on_dom_activity is not None:
-                            on_dom_activity()
+                    if nudged and busy:
+                        post_nudge_idle_deadline = None
+                        if not nudge_activity_seen:
+                            activity_this_tick = True
+                            _record_activity(time.monotonic())
+                    elif nudged and nudge_activity_seen and not emitted and not activity_this_tick:
+                        now_idle = time.monotonic()
+                        if post_nudge_idle_deadline is None:
+                            post_nudge_idle_deadline = now_idle + max(nudge_wait_s, 0.0)
+                        if now_idle >= post_nudge_idle_deadline:
+                            break
                     if not busy and is_transient_ui_error(emitted):
                         if stability.observe(emitted, busy=False, now=time.monotonic()):
                             if not reloaded_once and (reload_u := _continuable_url()) is not None:
@@ -1213,10 +1223,7 @@ class PlaywrightBackend(GeminiBackend):
                                     emitted = reloaded_txt
                                     saw_response = True
                                     stability.reset()
-                                    last_change = time.monotonic()
-                                    if nudged:
-                                        nudge_activity_seen = True
-                                    deadline = last_change + timeout_s
+                                    _record_activity(time.monotonic(), touch_dom=False)
                                     if on_delta is not None:
                                         on_delta(reloaded_txt)
                                     continue
@@ -1269,6 +1276,7 @@ class PlaywrightBackend(GeminiBackend):
                                 last_activity_fp = ""
                                 nudged = True
                                 nudge_activity_seen = False
+                                post_nudge_idle_deadline = None
                                 stability.reset()
                                 emitted = ""
                                 saw_response = False
@@ -1294,12 +1302,15 @@ class PlaywrightBackend(GeminiBackend):
                         chat_url=late.chat_url or locked_chat_url or page.url,
                     )
 
-                if nudged and not nudge_activity_seen:
+                _notify_chat_url()
+                now_exit = time.monotonic()
+                hard_exceeded = hard_deadline is not None and now_exit >= hard_deadline
+                post_nudge_idle_expired = (
+                    post_nudge_idle_deadline is not None and now_exit >= post_nudge_idle_deadline
+                )
+                if nudged and (not nudge_activity_seen or post_nudge_idle_expired) and not hard_exceeded:
                     reply_text = (emitted or pre_nudge_reply).strip()
                     return AskResponse(response=reply_text, model=model, chat_url=locked_chat_url or page.url)
-
-                _notify_chat_url()
-                hard_exceeded = hard_deadline is not None and time.monotonic() >= hard_deadline
                 if not hard_exceeded and not reloaded_once and (reload_u := _continuable_url()) is not None:
                     reloaded_once = True
                     early_r, reloaded_txt = await _reload_and_recover(reload_u)
