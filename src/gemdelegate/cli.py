@@ -213,7 +213,13 @@ def ask_cmd(
     ] = None,
     no_nudge: Annotated[
         bool,
-        typer.Option("--no-nudge", help="Disable deterministic MCP completion nudge"),
+        typer.Option(
+            "--no-nudge",
+            help=(
+                "Disable only the internal post-turn MCP report_task_done reminder "
+                "(not the gmd nudge command); unreported turns still exit 7"
+            ),
+        ),
     ] = False,
     acceptance: Annotated[
         list[str] | None,
