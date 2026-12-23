@@ -273,6 +273,24 @@ class ApprovalsConfig(pydantic.BaseModel):
         return v
 
 
+class NotifyConfig(pydantic.BaseModel):
+    model_config = {"extra": "forbid"}
+    chat_url: str = ""
+    timeout_s: int = 120
+
+    @pydantic.field_validator("chat_url")
+    @classmethod
+    def _strip_chat_url(cls, v: str) -> str:
+        return v.strip()
+
+    @pydantic.field_validator("timeout_s")
+    @classmethod
+    def _positive_timeout(cls, v: int) -> int:
+        if v <= 0:
+            raise ValueError("timeout_s must be > 0")
+        return v
+
+
 class SelectorsConfig(pydantic.BaseModel):
     model_config = {"extra": "forbid"}
     composer: list[str] = []
@@ -329,6 +347,7 @@ class Config(pydantic.BaseModel):
     pacing: PacingConfig = PacingConfig()
     limits: LimitsConfig = LimitsConfig()
     mcp: McpConfig = pydantic.Field(default_factory=McpConfig)
+    notify: NotifyConfig = pydantic.Field(default_factory=NotifyConfig)
     approvals: ApprovalsConfig = pydantic.Field(default_factory=ApprovalsConfig)
     selectors: SelectorsConfig = SelectorsConfig()
     profiles: dict[str, ProfileConfig] = {}

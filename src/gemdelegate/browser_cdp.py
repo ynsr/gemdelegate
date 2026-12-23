@@ -122,6 +122,40 @@ def _headless_window_size_args(
     return [_DEFAULT_HEADLESS_WINDOW_SIZE]
 
 
+def _default_linux_dbus_address() -> str | None:
+    """Return unix:path=/run/user/<uid>/bus when the Linux user D-Bus socket exists."""
+    if not sys.platform.startswith("linux"):
+        return None
+    uid = getattr(os, "getuid", lambda: -1)()
+    if uid < 0:
+        return None
+    bus_path = Path(f"/run/user/{uid}/bus")
+    with contextlib.suppress(OSError):
+        if bus_path.is_socket():
+            return f"unix:path={bus_path}"
+    return None
+
+
+def resolve_browser_env(
+    timezone: str,
+    *,
+    password_store: str = "auto",
+    env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Build Chromium subprocess env, auto-defaulting Linux D-Bus user bus when present."""
+    resolved = dict(os.environ if env is None else env)
+    resolved["TZ"] = timezone
+    if (
+        sys.platform.startswith("linux")
+        and password_store == "auto"
+        and not resolved.get("DBUS_SESSION_BUS_ADDRESS", "").strip()
+    ):
+        bus_addr = _default_linux_dbus_address()
+        if bus_addr:
+            resolved["DBUS_SESSION_BUS_ADDRESS"] = bus_addr
+    return resolved
+
+
 def has_missing_keyring_env(
     password_store: str = "basic",
     *,
@@ -420,7 +454,7 @@ def spawn_cdp_browser(
     if not headed:
         args.append("--headless=new")
     args.append(f"--user-data-dir={profile_dir}")
-    env = {**os.environ, "TZ": timezone}
+    env = resolve_browser_env(timezone, password_store=password_store)
 
     stderr_log = profile_dir / "browser-stderr.log"
     stderr_fd = os.open(stderr_log, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -536,7 +570,15 @@ def ensure_cdp_browser(
             )
             stop_browser_process(meta.pid)
             clear_browser_metadata(profile_dir)
-        if has_missing_keyring_env(password_store):
+        active_lock_pid = singleton_lock_pid(profile_dir)
+        if active_lock_pid is not None:
+            raise GemdelegateError(
+                "PROFILE_BUSY",
+                f"profile {display_name!r} is locked by an active browser process (pid={active_lock_pid})",
+                "wait for `gmd login` to finish or close the Chrome/Brave window using this profile",
+            )
+        resolved_env = resolve_browser_env(timezone, password_store=password_store)
+        if has_missing_keyring_env(password_store, env=resolved_env):
             print(
                 f"warning: profile {display_name!r} uses password_store='auto' without "
                 "DBUS_SESSION_BUS_ADDRESS; Chrome may not decrypt saved cookies in non-desktop/headless shells",

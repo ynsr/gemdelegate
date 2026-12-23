@@ -199,12 +199,13 @@ class GeminiBackend(ABC):
         nudge_prompt: str | None = None, nudge_wait_s: float = 0.0,
         is_continuation: bool = False,
         page_load_timeout_s: float = 120.0,
-        ui_mode: UiMode = "task",
+        ui_mode: UiMode | None = "task",
         on_activity_check: Callable[[], bool] | None = None,
         on_dom_activity: Callable[[], None] | None = None,
         on_chat_url: Callable[[str], None] | None = None,
         max_task_duration_s: float = 0.0,
         watch_existing: bool = False,
+        wait_for_idle_s: float = 0.0,
     ) -> AskResponse: ...
 
     @abstractmethod
@@ -264,12 +265,13 @@ class FakeBackend(GeminiBackend):
         nudge_prompt: str | None = None, nudge_wait_s: float = 0.0,
         is_continuation: bool = False,
         page_load_timeout_s: float = 120.0,
-        ui_mode: UiMode = "task",
+        ui_mode: UiMode | None = "task",
         on_activity_check: Callable[[], bool] | None = None,
         on_dom_activity: Callable[[], None] | None = None,
         on_chat_url: Callable[[str], None] | None = None,
         max_task_duration_s: float = 0.0,
         watch_existing: bool = False,
+        wait_for_idle_s: float = 0.0,
     ) -> AskResponse:
         self.calls.append({
             "prompt": prompt,
@@ -284,6 +286,7 @@ class FakeBackend(GeminiBackend):
             "page_load_timeout_s": page_load_timeout_s, "ui_mode": ui_mode,
             "max_task_duration_s": max_task_duration_s,
             "watch_existing": watch_existing,
+            "wait_for_idle_s": wait_for_idle_s,
             "on_activity_check": on_activity_check, "on_dom_activity": on_dom_activity,
             "on_chat_url": on_chat_url,
         })
@@ -986,12 +989,13 @@ class PlaywrightBackend(GeminiBackend):
         nudge_prompt: str | None = None, nudge_wait_s: float = 0.0,
         is_continuation: bool = False,
         page_load_timeout_s: float = 120.0,
-        ui_mode: UiMode = "task",
+        ui_mode: UiMode | None = "task",
         on_activity_check: Callable[[], bool] | None = None,
         on_dom_activity: Callable[[], None] | None = None,
         on_chat_url: Callable[[str], None] | None = None,
         max_task_duration_s: float = 0.0,
         watch_existing: bool = False,
+        wait_for_idle_s: float = 0.0,
     ) -> AskResponse:
         from playwright.async_api import async_playwright
 
@@ -1095,17 +1099,18 @@ class PlaywrightBackend(GeminiBackend):
                             )
 
                         if not watch_existing:
-                            await ensure_ui_mode(
-                                page,
-                                ui_mode,
-                                task_selectors=self.selectors.task_mode_button,
-                                chat_selectors=self.selectors.chat_mode_button,
-                                first_visible=self._first_visible,
-                                required=chat_url is None and not is_continuation,
-                                pace_after_click_s=self.pace_after_click_s,
-                                sleep_fn=self._sleep_fn,
-                                toggle_timeout_ms=_remaining_warmup_ms(),
-                            )
+                            if ui_mode is not None:
+                                await ensure_ui_mode(
+                                    page,
+                                    ui_mode,
+                                    task_selectors=self.selectors.task_mode_button,
+                                    chat_selectors=self.selectors.chat_mode_button,
+                                    first_visible=self._first_visible,
+                                    required=chat_url is None and not is_continuation,
+                                    pace_after_click_s=self.pace_after_click_s,
+                                    sleep_fn=self._sleep_fn,
+                                    toggle_timeout_ms=_remaining_warmup_ms(),
+                                )
                             composer = (
                                 await self._first_visible(page, self.selectors.composer, timeout_ms=5000) or composer
                             )
@@ -1206,6 +1211,31 @@ class PlaywrightBackend(GeminiBackend):
                             )
 
                 if not skip_submit:
+                    if wait_for_idle_s > 0.0 and chat_url is not None and not watch_existing:
+                        idle_deadline = time.monotonic() + wait_for_idle_s
+                        idle_poll_s = max(poll_interval_ms, 250) / 1000.0
+                        while True:
+                            is_streaming, _, _, _ = await self._probe_session_streaming(
+                                page,
+                                approval_tracker=approval_tracker,
+                                profile_name=profile_name,
+                                task_id=task_id,
+                                poll_interval_ms=poll_interval_ms,
+                            )
+                            if not is_streaming:
+                                break
+                            remaining_idle = idle_deadline - time.monotonic()
+                            if remaining_idle <= 0.0:
+                                raise GemdelegateError(
+                                    "PROFILE_BUSY",
+                                    f"chat {chat_url} is still streaming after {wait_for_idle_s:.0f}s",
+                                    "retry once the active Gemini reply finishes",
+                                )
+                            await self._sleep_fn(min(idle_poll_s, remaining_idle))
+                        before_count, _before_last_fp = await snapshot_responses(
+                            page, self.selectors.response_container
+                        )
+                        before_activity_count = await snapshot_activity_containers(page)
                     if composer is None:
                         composer = await self._first_visible(page, self.selectors.composer, timeout_ms=5000)
                     if composer is None:
