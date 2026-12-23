@@ -47,6 +47,10 @@ def register_cli_help_catalog() -> None:
                 "Inspect and cancel queued MCP tasks.",
                 "task status [TASK_ID] -> task cancel <TASK_ID>",
             ),
+            "queue": GroupMeta(
+                "Inspect queued per-chat prompts.",
+                "queue list [--chat-url URL]",
+            ),
             "completions": GroupMeta(
                 "Generate shell completion scripts.",
                 "completions show bash|zsh|fish",
@@ -73,6 +77,20 @@ def register_cli_help_catalog() -> None:
                     "gemdelegate ask 'Hello'",
                     "gemdelegate ask --prompt-file prompt.txt --output json",
                 ),
+            ),
+            "notify": HelpMeta(
+                summary="Send a worker callback message to an existing Gemini chat session.",
+                panel="Core",
+                safety=("mutates-remote",),
+                key_flags=(
+                    "--chat-url, --task-id, --status, --summary, --url,"
+                    " --profile/-p, --timeout, --headed/--headless, --json"
+                ),
+                constraints=(
+                    "Resolves --chat-url > GEMDELEGATE_NOTIFY_CHAT_URL > [notify].chat_url;"
+                    " omits --mode; headless default."
+                ),
+                examples=("gmd notify --status done --task-id abc --summary 'PR merged' --json",),
             ),
             "models": HelpMeta(
                 summary="List configured and built-in Gemini Web model choices (offline).",
@@ -140,6 +158,7 @@ def register_cli_help_catalog() -> None:
             "profile": HelpMeta(summary="Manage browser profiles.", panel="Management"),
             "browser": HelpMeta(summary="Inspect, reap, and stop long-lived profile browsers.", panel="Management"),
             "task": HelpMeta(summary="Inspect and cancel queued MCP tasks.", panel="Management"),
+            "queue": HelpMeta(summary="Inspect queued per-chat prompts.", panel="Management"),
             "completions": HelpMeta(summary="Generate shell completion scripts.", panel="Management"),
             "profile list": HelpMeta(
                 summary="List configured browser profiles.",
@@ -238,6 +257,12 @@ def register_cli_help_catalog() -> None:
                 required="<task_id>",
                 key_flags="--reason, --json",
                 examples=("gmd task cancel abc12345", "gmd task cancel abc12345 --reason 'superseded' --json"),
+            ),
+            "queue list": HelpMeta(
+                summary="List queued and active per-chat prompts.",
+                safety=("read-only",),
+                key_flags="--chat-url, --output/-o, --json",
+                examples=("gmd queue list --json", "gmd queue list --chat-url https://gemini.google.com/app/abc"),
             ),
             "completions show": HelpMeta(
                 summary="Print shell completion script.",

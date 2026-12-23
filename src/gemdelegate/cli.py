@@ -28,6 +28,7 @@ from .cli_profile import (
     is_no_color,
     profile_app,
 )
+from .cli_queue import QUEUE_COLUMNS, queue_app
 from .cli_task import task_app
 from .config import ApprovalMode, Config, ThinkingLevel, UiMode, load_config
 from .doctor import run_doctor
@@ -45,6 +46,7 @@ from .inspect_runner import execute_inspect
 from .login import run_login
 from .mcp_stdio import run_stdio_server
 from .model_match import discover_models
+from .notify import NotifyStatus, execute_notify
 from .output import (
     emit_ask_result,
     emit_error,
@@ -88,6 +90,12 @@ class ThinkingLevelArg(StrEnum):
     high = "high"
 
 
+class NotifyStatusArg(StrEnum):
+    done = "done"
+    failed = "failed"
+    blocked = "blocked"
+
+
 app = typer.Typer(
     name="gemdelegate",
     cls=RichHelpGroup,
@@ -105,6 +113,7 @@ app = typer.Typer(
 app.add_typer(profile_app, name="profile")
 app.add_typer(browser_app, name="browser")
 app.add_typer(task_app, name="task")
+app.add_typer(queue_app, name="queue")
 
 completions_app = typer.Typer(
     cls=RichHelpGroup,
@@ -217,7 +226,7 @@ def ask_cmd(
             "--no-nudge",
             help=(
                 "Disable only the internal post-turn MCP report_task_done reminder "
-                "(not the gmd nudge command); unreported turns still exit 7"
+                "(not the gmd notify command); unreported turns still exit 7"
             ),
         ),
     ] = False,
@@ -324,6 +333,69 @@ def ask_cmd(
         raise typer.Exit(code=EXIT_TASK_BLOCKED)
     if strict_outcome and result.outcome == "failed":
         raise typer.Exit(code=EXIT_TASK_FAILED)
+
+
+@app.command("notify")
+def notify_cmd(
+    message: Annotated[str | None, typer.Argument(help="Notification text (or pipe via stdin / --file)")] = None,
+    file: Annotated[
+        Path | None,
+        typer.Option("--file", "-f", help="Read notification text from file"),
+    ] = None,
+    chat_url: Annotated[
+        str | None,
+        typer.Option(
+            "--chat-url",
+            help="Target Gemini chat URL (overrides GEMDELEGATE_NOTIFY_CHAT_URL and config [notify].chat_url)",
+        ),
+    ] = None,
+    task_id: Annotated[str | None, typer.Option("--task-id", help="Optional worker task ID")] = None,
+    status: Annotated[
+        NotifyStatusArg | None,
+        typer.Option("--status", help="Optional terminal worker status (done|failed|blocked)"),
+    ] = None,
+    summary: Annotated[str | None, typer.Option("--summary", help="Optional short summary line")] = None,
+    url: Annotated[str | None, typer.Option("--url", help="Optional link (PR, issue, or worker chat URL)")] = None,
+    profile: Annotated[
+        str | None,
+        typer.Option("--profile", "-p", help="Profile name", autocompletion=complete_profiles),
+    ] = None,
+    proxy: Annotated[str | None, typer.Option("--proxy", help="Proxy URL override")] = None,
+    timezone: Annotated[str | None, typer.Option("--timezone", help="Expected IANA timezone")] = None,
+    refresh_timezone: Annotated[bool, typer.Option("--refresh-timezone", help="Bypass GeoIP timezone cache")] = False,
+    timeout: Annotated[
+        float | None,
+        typer.Option("--timeout", help="Response timeout in seconds (default: 120)"),
+    ] = None,
+    headed: Annotated[
+        bool | None,
+        typer.Option("--headed/--headless", help="Run headless (default) or visible browser"),
+    ] = None,
+    output: OutputOpt = None,
+    as_json: JsonFlag = False,
+    no_color: NoColor = False,
+) -> None:
+    """Send a worker callback notification to an existing Gemini chat session."""
+    cfg = load_config()
+    fmt = resolve_output_format(output, as_json, False, sys.stdout.isatty())
+    result = execute_notify(
+        cfg,
+        message=message,
+        prompt_file=file,
+        task_id=task_id,
+        status=cast(NotifyStatus, status.value) if status is not None else None,
+        summary=summary,
+        url=url,
+        chat_url=chat_url,
+        profile_name=profile,
+        cli_proxy=proxy,
+        cli_timezone=timezone,
+        refresh_timezone=refresh_timezone,
+        timeout_s=timeout,
+        headed=headed,
+        no_input=bool(os.environ.get("GEMDELEGATE_NO_INPUT")),
+    )
+    emit_ask_result(result, fmt, no_color=is_no_color())
 
 
 @app.command("models")
@@ -501,6 +573,7 @@ def schema_cmd(no_color: NoColor = False) -> None:
             "profiles": list(PROFILE_COLUMNS),
             "ask": list(AskResult._fields),
             "status": list(StatusResult._fields),
+            "queue": list(QUEUE_COLUMNS),
         },
     }
     print(json.dumps(payload, indent=2))

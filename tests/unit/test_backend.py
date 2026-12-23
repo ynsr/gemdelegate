@@ -2632,6 +2632,7 @@ def test_ensure_cdp_browser_auto_restarts_idle_stale_and_warns_keyring(
     monkeypatch.setattr("gemdelegate.browser_cdp.active_slot_count", lambda _p, _m: 1)
     monkeypatch.setattr("gemdelegate.browser_cdp.stop_browser_process", lambda pid: stopped.append(pid))
     monkeypatch.setattr("gemdelegate.browser_cdp.spawn_cdp_browser", _fake_spawn)
+    monkeypatch.setattr("gemdelegate.browser_cdp._default_linux_dbus_address", lambda: None)
 
     meta = ensure_cdp_browser(
         pdir,

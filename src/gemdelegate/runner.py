@@ -29,6 +29,13 @@ from .model_match import DEFAULT_FALLBACK_MODEL, DEFAULT_FREE_MODEL, DEFAULT_PAI
 from .pacing import enforce_pacing
 from .pool import AcquiredProfile, resolve_and_acquire_profile, resolve_profile_for_status
 from .prompt import format_dom_prompt, prepare_prompt
+from .prompt_queue import (
+    ChatTurnClaim,
+    abort_chat_turn,
+    acquire_chat_turn,
+    complete_chat_turn,
+    fail_chat_turn,
+)
 from .proxy import redact_proxy_url, resolve_proxy_url, verify_proxy_running
 from .retry_context import DEFAULT_CONTINUE_PROMPT, sanitize_continue_prompt
 from .safety import HALT_ERROR_CODES, halt_profile
@@ -69,6 +76,8 @@ class AskResult(NamedTuple):
     reply_excerpt: str = ""
     acceptance_passed: bool | None = None
     acceptance_attempts: int = 0
+    coalesced: bool = False
+    coalesced_count: int = 1
 
 
 class StatusResult(NamedTuple):
@@ -168,7 +177,8 @@ class _TurnContext:
     use_headed: bool
     tracker: ApprovalTracker
     use_mcp: bool
-    ui_mode: UiMode
+    ui_mode: UiMode | None
+    save_session_state: bool
     no_nudge: bool
     repo_path: str | None
     dump_dom: Path | None
@@ -343,19 +353,20 @@ def _run_turn(
         if ctx.on_session is not None and url != emitted_session_url:
             emitted_session_url = url
             ctx.on_session(url)
-        with contextlib.suppress(OSError):
-            save_session(
-                ctx.acquired.name,
-                ctx.repo_path,
-                ChatSession(
-                    chat_url=url,
-                    mentioned_app=(ctx.cfg.mcp.app_mention.strip() or "@Gembridge") if ctx.use_mcp else "",
-                    task_mode=(ctx.ui_mode == "task"),
-                    ui_mode=ctx.ui_mode,
-                    model=ctx.model,
-                    updated_at=_utc_iso(),
-                ),
-            )
+        if ctx.save_session_state:
+            with contextlib.suppress(OSError):
+                save_session(
+                    ctx.acquired.name,
+                    ctx.repo_path,
+                    ChatSession(
+                        chat_url=url,
+                        mentioned_app=(ctx.cfg.mcp.app_mention.strip() or "@Gembridge") if ctx.use_mcp else "",
+                        task_mode=(ctx.ui_mode != "chat"),
+                        ui_mode=ctx.ui_mode or "task",
+                        model=ctx.model,
+                        updated_at=_utc_iso(),
+                    ),
+                )
 
     if attempt == 0 and ctx.on_start is not None:
         ctx.on_start(
@@ -375,6 +386,12 @@ def _run_turn(
             with contextlib.suppress(ValueError, OSError):
                 cancel_task(task.task_id, reason="signal")
         raise
+    effective_turn_timeout = ctx.timeout_s if ctx.timeout_s is not None else float(ctx.cfg.limits.timeout_s)
+    wait_for_idle_s = (
+        min(float(ctx.cfg.limits.lock_wait_s), effective_turn_timeout)
+        if (turn_chat_url is not None and not watch_existing)
+        else 0.0
+    )
     try:
         ans = asyncio.run(
             ctx.be.ask(
@@ -385,7 +402,7 @@ def _run_turn(
                 model=ctx.model,
                 thinking_level=ctx.thinking_level,
                 chat_url=turn_chat_url,
-                timeout_s=ctx.timeout_s if ctx.timeout_s is not None else float(ctx.cfg.limits.timeout_s),
+                timeout_s=effective_turn_timeout,
                 poll_interval_ms=ctx.cfg.limits.poll_interval_ms,
                 settle_ms=ctx.cfg.limits.settle_ms,
                 headed=ctx.use_headed,
@@ -411,6 +428,7 @@ def _run_turn(
                 on_chat_url=_on_chat_url,
                 max_task_duration_s=float(ctx.cfg.limits.max_task_duration_s),
                 watch_existing=watch_existing,
+                wait_for_idle_s=wait_for_idle_s,
                 **({"dump_dom_dir": ctx.dump_dom} if ctx.dump_dom is not None else {}),
             )
         )
@@ -445,15 +463,15 @@ def _run_turn(
 
     elapsed_ms = int((time.monotonic() - ctx.t0) * 1000)
     effective_url = ans.chat_url or fallback_chat_url
-    if is_continuable_chat_url(effective_url):
+    if ctx.save_session_state and is_continuable_chat_url(effective_url):
         save_session(
             ctx.acquired.name,
             ctx.repo_path,
             ChatSession(
                 chat_url=effective_url,
                 mentioned_app=(ctx.cfg.mcp.app_mention.strip() or "@Gembridge") if ctx.use_mcp else "",
-                task_mode=(ctx.ui_mode == "task"),
-                ui_mode=ctx.ui_mode,
+                task_mode=(ctx.ui_mode != "chat"),
+                ui_mode=ctx.ui_mode or "task",
                 model=ans.model or ctx.model,
                 updated_at=_utc_iso(),
             ),
@@ -511,6 +529,7 @@ def execute_ask(
     headed: bool | None = None,
     allow_dom_fallback: bool = False,
     ui_mode: UiMode | None = None,
+    skip_ui_mode: bool = False,
     approval_mode: ApprovalMode | None = None,
     no_nudge: bool = False,
     acceptance: list[str] | None = None,
@@ -573,14 +592,62 @@ def execute_ask(
                     "start GemBridge or pass --allow-dom-fallback",
                 )
 
-    acquired = resolve_and_acquire_profile(cfg, profile_name=profile_name)
-    from .browser_reaper import clear_runner_lease, spawn_idle_reaper, write_runner_lease
-    from .locking import touch_browser_last_used
+    queue_chat_url: str | None = None
+    if chat_url and is_continuable_chat_url(chat_url):
+        queue_chat_url = chat_url
+    elif continue_session or resume_task_id:
+        hint_profile = profile_name or cfg.default_profile
+        if hint_profile:
+            with contextlib.suppress(GemdelegateError):
+                pre_saved = load_session(hint_profile, prepared.repo_path)
+                if pre_saved is not None and is_continuable_chat_url(pre_saved.chat_url):
+                    queue_chat_url = pre_saved.chat_url
 
-    write_runner_lease(acquired.profile_dir)
+    chat_claim: ChatTurnClaim | None = None
+    effective_timeout_pre = timeout_s if timeout_s is not None else float(cfg.limits.timeout_s)
+    if queue_chat_url is not None:
+        queue_wait_s = min(float(cfg.limits.lock_wait_s), effective_timeout_pre)
+        chat_claim = acquire_chat_turn(
+            chat_url=queue_chat_url,
+            profile=profile_name or cfg.default_profile or "",
+            delivery_mode="mcp" if use_mcp else "dom",
+            prompt=prepared.raw_prompt,
+            wait_s=queue_wait_s,
+        )
+        if chat_claim.role == "follower":
+            shared = chat_claim.result or {}
+            return AskResult(
+                response=str(shared.get("response", "")),
+                model=shared.get("model"),
+                profile=str(shared.get("profile", profile_name or cfg.default_profile or "")),
+                profile_type=str(shared.get("profile_type", "")),
+                chat_url=str(shared.get("chat_url", queue_chat_url)),
+                repo_path=shared.get("repo_path"),
+                elapsed_ms=int((time.monotonic() - t0) * 1000),
+                completed_at=str(shared.get("completed_at", _utc_iso())),
+                status=str(shared.get("status", "ok")),
+                outcome=str(shared.get("outcome", "completed")),
+                task_id=shared.get("task_id"),
+                summary=str(shared.get("summary", "")),
+                changed_files=tuple(shared.get("changed_files") or ()),
+                commands_run=tuple(shared.get("commands_run") or ()),
+                untrusted=bool(shared.get("untrusted", True)),
+                reply_excerpt=str(shared.get("reply_excerpt", "")),
+                acceptance_passed=shared.get("acceptance_passed"),
+                acceptance_attempts=int(shared.get("acceptance_attempts", 0)),
+                coalesced=chat_claim.coalesced,
+                coalesced_count=chat_claim.coalesced_count,
+            )
+
+    acquired: AcquiredProfile | None = None
     be: GeminiBackend | None = None
     with _signal_guard():
         try:
+            acquired = resolve_and_acquire_profile(cfg, profile_name=profile_name)
+            from .browser_reaper import clear_runner_lease, spawn_idle_reaper, write_runner_lease
+            from .locking import touch_browser_last_used
+
+            write_runner_lease(acquired.profile_dir)
             proxy_url = resolve_proxy_url(cli_proxy, acquired.profile, cfg)
             verify_proxy_running(proxy_url, timeout_s=cfg.proxy.connect_timeout_s)
             expected_tz = resolve_expected_timezone(cli_timezone, acquired.profile, cfg)
@@ -618,13 +685,24 @@ def execute_ask(
                 if saved.mentioned_app and saved.mentioned_app.strip().lower() == expected_mention.lower():
                     include_mention = False
 
-            effective_ui_mode: UiMode = ui_mode if ui_mode is not None else cfg.limits.default_mode
-            if is_continuation and ui_mode is None and saved is not None and saved.ui_mode in ("task", "chat"):
+            effective_ui_mode: UiMode | None = (
+                None if skip_ui_mode else (ui_mode if ui_mode is not None else cfg.limits.default_mode)
+            )
+            if (
+                not skip_ui_mode
+                and is_continuation
+                and ui_mode is None
+                and saved is not None
+                and saved.ui_mode in ("task", "chat")
+            ):
                 effective_ui_mode = "chat" if saved.ui_mode == "chat" else "task"
 
-            model = resolve_model(cli_model, acquired.profile, ui_mode=effective_ui_mode)
-            effective_thinking_level = resolve_thinking_level(
-                thinking_level, acquired.profile, cfg, ui_mode=effective_ui_mode
+            mode_for_resolve: UiMode = effective_ui_mode or "task"
+            model = None if skip_ui_mode else resolve_model(cli_model, acquired.profile, ui_mode=mode_for_resolve)
+            effective_thinking_level = (
+                None
+                if skip_ui_mode
+                else resolve_thinking_level(thinking_level, acquired.profile, cfg, ui_mode=mode_for_resolve)
             )
 
             effective_timeout = timeout_s if timeout_s is not None else float(cfg.limits.timeout_s)
@@ -654,6 +732,7 @@ def execute_ask(
                 tracker=tracker,
                 use_mcp=use_mcp,
                 ui_mode=effective_ui_mode,
+                save_session_state=not skip_ui_mode,
                 no_nudge=no_nudge,
                 repo_path=prepared.repo_path,
                 dump_dom=dump_dom,
@@ -668,8 +747,16 @@ def execute_ask(
             captured_task_ids: list[str] = []
             max_transient_retries = max(0, int(cfg.limits.transient_retries))
             transient_attempt = 0
-            turn_raw_prompt = prepared.raw_prompt
-            turn_dom_prompt = prepared.final_prompt
+            turn_raw_prompt = (
+                chat_claim.combined_prompt
+                if (chat_claim is not None and chat_claim.coalesced)
+                else prepared.raw_prompt
+            )
+            turn_dom_prompt = (
+                format_dom_prompt(turn_raw_prompt, prepared.repo_path)
+                if (chat_claim is not None and chat_claim.coalesced)
+                else prepared.final_prompt
+            )
             if is_continuation:
                 turn_raw_prompt = sanitize_continue_prompt(turn_raw_prompt)
                 turn_dom_prompt = format_dom_prompt(turn_raw_prompt, prepared.repo_path)
@@ -719,7 +806,15 @@ def execute_ask(
                     turn_raw_prompt = DEFAULT_CONTINUE_PROMPT
                     turn_dom_prompt = turn_raw_prompt
 
+            if chat_claim is not None and chat_claim.coalesced:
+                result = result._replace(
+                    coalesced=True,
+                    coalesced_count=chat_claim.coalesced_count,
+                )
+
             if not acceptance or result.status != "ok":
+                if chat_claim is not None:
+                    complete_chat_turn(chat_claim, result._asdict())
                 return result
 
             accept_cwd = Path(prepared.repo_path) if prepared.repo_path else (cwd or Path.cwd())
@@ -730,20 +825,26 @@ def execute_ask(
                 attempts += 1
                 acc_res = run_acceptance_commands(acceptance, cwd=accept_cwd, timeout_s=acc_timeout)
                 if acc_res.passed:
-                    return result._replace(
+                    final_res = result._replace(
                         elapsed_ms=int((time.monotonic() - t0) * 1000),
                         completed_at=_utc_iso(),
                         acceptance_passed=True,
                         acceptance_attempts=attempts,
                     )
+                    if chat_claim is not None:
+                        complete_chat_turn(chat_claim, final_res._asdict())
+                    return final_res
                 if attempts > max_retries:
-                    return result._replace(
+                    final_res = result._replace(
                         elapsed_ms=int((time.monotonic() - t0) * 1000),
                         completed_at=_utc_iso(),
                         status="acceptance_failed",
                         acceptance_passed=False,
                         acceptance_attempts=attempts,
                     )
+                    if chat_claim is not None:
+                        complete_chat_turn(chat_claim, final_res._asdict())
+                    return final_res
                 retry_prompt = build_acceptance_retry_prompt(
                     prepared.raw_prompt,
                     acc_res,
@@ -761,24 +862,37 @@ def execute_ask(
                     attempt=attempts,
                 )
                 if result.status == "completed_unreported":
-                    return result._replace(
+                    final_res = result._replace(
                         acceptance_passed=False,
                         acceptance_attempts=attempts,
                     )
+                    if chat_claim is not None:
+                        complete_chat_turn(chat_claim, final_res._asdict())
+                    return final_res
+        except GemdelegateError as exc:
+            if chat_claim is not None:
+                fail_chat_turn(chat_claim, exc)
+            raise
         finally:
-            clear_runner_lease(acquired.profile_dir, pid=os.getpid())
-            acquired.lease.release()
-            if be is not None and not cfg.browser.keep_alive:
-                be.shutdown_if_idle(acquired.profile_dir, acquired.profile.max_concurrency)
-            elif cfg.browser.keep_alive:
-                touch_browser_last_used(acquired.profile_dir)
-                spawn_idle_reaper(
-                    acquired.profile_dir,
-                    max_concurrency=acquired.profile.max_concurrency,
-                    idle_stop_s=cfg.browser.idle_stop_s,
-                    watchdog_pct=cfg.browser.idle_cpu_watchdog_pct,
-                    watchdog_s=cfg.browser.idle_cpu_watchdog_s,
-                )
+            if chat_claim is not None:
+                abort_chat_turn(chat_claim)
+            if acquired is not None:
+                from .browser_reaper import clear_runner_lease, spawn_idle_reaper
+                from .locking import touch_browser_last_used
+
+                clear_runner_lease(acquired.profile_dir, pid=os.getpid())
+                acquired.lease.release()
+                if be is not None and not cfg.browser.keep_alive:
+                    be.shutdown_if_idle(acquired.profile_dir, acquired.profile.max_concurrency)
+                elif cfg.browser.keep_alive:
+                    touch_browser_last_used(acquired.profile_dir)
+                    spawn_idle_reaper(
+                        acquired.profile_dir,
+                        max_concurrency=acquired.profile.max_concurrency,
+                        idle_stop_s=cfg.browser.idle_stop_s,
+                        watchdog_pct=cfg.browser.idle_cpu_watchdog_pct,
+                        watchdog_s=cfg.browser.idle_cpu_watchdog_s,
+                    )
 
 
 def execute_status(
