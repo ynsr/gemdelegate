@@ -133,7 +133,7 @@ def _remove_entry(entry_id: str) -> None:
 def _prune_stale_entries(entries: list[QueueEntry], *, now: float) -> list[QueueEntry]:
     alive: list[QueueEntry] = []
     for entry in entries:
-        if entry.status == "queued" and not is_pid_alive(entry.pid):
+        if entry.status in {"queued", "running"} and not is_pid_alive(entry.pid):
             _remove_entry(entry.entry_id)
             continue
         if entry.status in {"done", "failed"}:
@@ -251,7 +251,7 @@ def acquire_chat_turn(
                 claimed_by_other = current.status == "running" and current.batch_leader_id != entry.entry_id
                 if claimed_by_other and current.batch_leader_id:
                     leader_rec = _read_entry(_entry_path(current.batch_leader_id))
-                    if leader_rec is not None and not is_pid_alive(leader_rec.pid):
+                    if leader_rec is None or not is_pid_alive(leader_rec.pid):
                         _remove_entry(entry.entry_id)
                         raise GemdelegateError(
                             "TRANSIENT_UI_ERROR",
@@ -268,39 +268,33 @@ def acquire_chat_turn(
                     acquired_exec = False
 
                 if acquired_exec:
-                    with _meta_lock(key):
-                        current = _read_entry(_entry_path(entry.entry_id))
-                        if current is None or current.status != "queued":
-                            with contextlib.suppress(Exception):
-                                exec_lock.release()
-                            continue
-
-                        candidates = _prune_stale_entries(_scan_entries(chat_key=key), now=time.time())
-                        queued = [e for e in candidates if e.status == "queued"]
-                        if delivery_mode == "dom":
-                            batch = [e for e in queued if e.delivery_mode == "dom"]
-                            if not any(e.entry_id == entry.entry_id for e in batch):
-                                batch.append(current)
-                            batch.sort(key=lambda e: (e.created_at, e.entry_id))
-                        else:
-                            batch = [current]
-
-                        coalesced = len(batch) > 1
-                        coalesced_count = len(batch)
-                        followers: list[QueueEntry] = []
-                        updated_leader = current.model_copy(
-                            update={
-                                "status": "running",
-                                "batch_leader_id": entry.entry_id,
-                                "coalesced": coalesced,
-                                "coalesced_count": coalesced_count,
-                            }
-                        )
-                        _write_entry(updated_leader)
-                        for item in batch:
-                            if item.entry_id == entry.entry_id:
+                    try:
+                        with _meta_lock(key):
+                            current = _read_entry(_entry_path(entry.entry_id))
+                            if current is None or current.status != "queued":
+                                with contextlib.suppress(Exception):
+                                    exec_lock.release()
                                 continue
-                            upd = item.model_copy(
+
+                            candidates = _prune_stale_entries(_scan_entries(chat_key=key), now=time.time())
+                            queued = [e for e in candidates if e.status == "queued"]
+                            if delivery_mode == "dom":
+                                batch = [
+                                    e
+                                    for e in queued
+                                    if e.delivery_mode == "dom"
+                                    and (not e.profile or e.profile == current.profile)
+                                ]
+                                if not any(e.entry_id == entry.entry_id for e in batch):
+                                    batch.append(current)
+                                batch.sort(key=lambda e: (e.created_at, e.entry_id))
+                            else:
+                                batch = [current]
+
+                            coalesced = len(batch) > 1
+                            coalesced_count = len(batch)
+                            followers: list[QueueEntry] = []
+                            updated_leader = current.model_copy(
                                 update={
                                     "status": "running",
                                     "batch_leader_id": entry.entry_id,
@@ -308,21 +302,39 @@ def acquire_chat_turn(
                                     "coalesced_count": coalesced_count,
                                 }
                             )
-                            _write_entry(upd)
-                            followers.append(upd)
+                            _write_entry(updated_leader)
+                            for item in batch:
+                                if item.entry_id == entry.entry_id:
+                                    continue
+                                upd = item.model_copy(
+                                    update={
+                                        "status": "running",
+                                        "batch_leader_id": entry.entry_id,
+                                        "coalesced": coalesced,
+                                        "coalesced_count": coalesced_count,
+                                    }
+                                )
+                                _write_entry(upd)
+                                followers.append(upd)
 
-                        combined = format_coalesced_prompt([item.prompt for item in batch])
-                        return ChatTurnClaim(
-                            role="leader",
-                            chat_url=norm_url,
-                            chat_key=key,
-                            entry=updated_leader,
-                            combined_prompt=combined,
-                            coalesced=coalesced,
-                            coalesced_count=coalesced_count,
-                            follower_entries=followers,
-                            exec_lock=exec_lock,
-                        )
+                            combined = format_coalesced_prompt([item.prompt for item in batch])
+                            return ChatTurnClaim(
+                                role="leader",
+                                chat_url=norm_url,
+                                chat_key=key,
+                                entry=updated_leader,
+                                combined_prompt=combined,
+                                coalesced=coalesced,
+                                coalesced_count=coalesced_count,
+                                follower_entries=followers,
+                                exec_lock=exec_lock,
+                            )
+                    except BaseException:
+                        with contextlib.suppress(Exception), _meta_lock(key):
+                            _remove_entry(entry.entry_id)
+                        with contextlib.suppress(Exception):
+                            exec_lock.release()
+                        raise
 
             if not claimed_by_other and time.monotonic() >= deadline:
                 with _meta_lock(key):

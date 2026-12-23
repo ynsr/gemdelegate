@@ -98,8 +98,14 @@ def _load_raw_notify_text(
     if prompt_file is not None:
         try:
             return prompt_file.read_text(encoding="utf-8")
-        except OSError as exc:
+        except (OSError, UnicodeDecodeError) as exc:
             raise GemdelegateError("INVALID_INPUT", f"cannot read {prompt_file}: {exc}") from exc
+    if message == "-":
+        stream = stdin if stdin is not None else sys.stdin
+        try:
+            return stream.read()
+        except (OSError, UnicodeDecodeError) as exc:
+            raise GemdelegateError("INVALID_INPUT", f"cannot read stdin: {exc}") from exc
     if message is not None:
         return message
     if stdin is None and has_structured:
@@ -108,7 +114,7 @@ def _load_raw_notify_text(
     if not getattr(stream, "isatty", lambda: True)():
         try:
             piped = stream.read()
-        except OSError:
+        except (OSError, UnicodeDecodeError):
             return None
         if piped.strip():
             return piped

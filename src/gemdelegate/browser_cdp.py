@@ -660,7 +660,7 @@ def launch_standalone_login(
             (profile_dir / "DevToolsActivePort").unlink()
     args = build_chromium_args(proxy_url, extra_args, remote_debugging_port=None, password_store=password_store)
     args.extend([f"--user-data-dir={profile_dir}", url])
-    env = {**os.environ, "TZ": timezone}
+    env = resolve_browser_env(timezone, password_store=password_store)
 
     stderr_tmp = tempfile.TemporaryFile()
     try:

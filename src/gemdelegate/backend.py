@@ -1217,7 +1217,7 @@ class PlaywrightBackend(GeminiBackend):
                         while True:
                             is_streaming, _, _, _ = await self._probe_session_streaming(
                                 page,
-                                approval_tracker=approval_tracker,
+                                approval_tracker=None,
                                 profile_name=profile_name,
                                 task_id=task_id,
                                 poll_interval_ms=poll_interval_ms,

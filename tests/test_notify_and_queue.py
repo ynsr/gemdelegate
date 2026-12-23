@@ -512,7 +512,10 @@ def test_backend_wait_for_idle_raises_profile_busy_when_streaming_never_ends(
     async def _composer(*a: Any, **kw: Any) -> object:
         return object()
 
+    seen_approval_trackers: list[Any] = []
+
     async def _always_streaming(*a: Any, **kw: Any) -> tuple[bool, int, str, str]:
+        seen_approval_trackers.append(kw.get("approval_tracker"))
         return True, 1, "still typing...", "fp1"
 
     async def _snap(*a: Any, **kw: Any) -> tuple[int, str]:
@@ -547,8 +550,165 @@ def test_backend_wait_for_idle_raises_profile_busy_when_streaming_never_ends(
                 headed=False,
                 max_concurrency=1,
                 ui_mode=None,
+                approval_tracker=object(),  # type: ignore[arg-type]
                 wait_for_idle_s=0.05,
             )
         )
     assert exc_info.value.code == "PROFILE_BUSY"
     assert exc_info.value.exit_code == EXIT_NETWORK
+    assert seen_approval_trackers and all(t is None for t in seen_approval_trackers)
+
+
+def test_dead_running_entry_pruned_and_missing_leader_unblocks_follower(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _make_cfg(tmp_path, monkeypatch)
+    now = time.time()
+    dead_running = QueueEntry(
+        entry_id="deadrun11111",
+        chat_url=CHAT_A,
+        chat_key=chat_url_key(CHAT_A),
+        profile="work",
+        delivery_mode="dom",
+        prompt="Crashed leader",
+        pid=999999999,
+        created_at=now - 10,
+        enqueued_at=_utc_iso(now - 10),
+        status="running",
+        batch_leader_id="deadrun11111",
+    )
+    _write_entry(dead_running)
+    assert list_queued_prompts(chat_url=CHAT_A) == []
+    assert not _entry_path("deadrun11111").exists()
+
+    # Follower whose batch_leader_id points to a missing leader entry unblocks immediately
+    key = chat_url_key(CHAT_A)
+    blocker = _exec_lock(key)
+    blocker.acquire()
+    err_box: list[GemdelegateError] = []
+
+    def _follower() -> None:
+        try:
+            acquire_chat_turn(
+                chat_url=CHAT_A,
+                profile="work",
+                delivery_mode="dom",
+                prompt="Orphaned follower",
+                wait_s=5.0,
+                poll_s=0.02,
+            )
+        except GemdelegateError as exc:
+            err_box.append(exc)
+
+    t = threading.Thread(target=_follower)
+    t.start()
+    deadline = time.monotonic() + 2.0
+    entries: list[QueueEntry] = []
+    while time.monotonic() < deadline and not entries:
+        entries = list_queued_prompts(chat_url=CHAT_A)
+        time.sleep(0.02)
+    assert len(entries) == 1
+    claimed = entries[0].model_copy(update={"status": "running", "batch_leader_id": "missing12345"})
+    _write_entry(claimed)
+    t.join(timeout=3.0)
+    blocker.release()
+
+    assert not t.is_alive()
+    assert len(err_box) == 1
+    assert err_box[0].code == "TRANSIENT_UI_ERROR"
+
+
+def test_acquire_chat_turn_releases_exec_lock_on_post_acquire_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _make_cfg(tmp_path, monkeypatch)
+    orig_write = _write_entry
+    calls = 0
+
+    def _flaky_write(entry: QueueEntry) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise OSError("disk full")
+        orig_write(entry)
+
+    monkeypatch.setattr("gemdelegate.prompt_queue._write_entry", _flaky_write)
+    with pytest.raises(OSError, match="disk full"):
+        acquire_chat_turn(
+            chat_url=CHAT_A,
+            profile="work",
+            delivery_mode="dom",
+            prompt="Fail after exec_lock",
+            wait_s=1.0,
+            poll_s=0.02,
+        )
+
+    # exec_lock must be released and immediately acquirable
+    lock = _exec_lock(chat_url_key(CHAT_A))
+    lock.acquire()
+    lock.release()
+
+
+def test_dom_coalescing_isolates_distinct_profiles(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _make_cfg(tmp_path, monkeypatch)
+    key = chat_url_key(CHAT_A)
+    blocker = _exec_lock(key)
+    blocker.acquire()
+
+    seen: list[tuple[str, str, bool, int]] = []
+
+    def _worker(prof: str, text: str) -> None:
+        claim = acquire_chat_turn(
+            chat_url=CHAT_A,
+            profile=prof,
+            delivery_mode="dom",
+            prompt=text,
+            wait_s=5.0,
+            poll_s=0.02,
+        )
+        seen.append((prof, claim.role, claim.coalesced, claim.coalesced_count))
+        if claim.role == "leader":
+            complete_chat_turn(claim, {"response": f"ok:{prof}"})
+
+    t1 = threading.Thread(target=_worker, args=("work", "From work"))
+    t2 = threading.Thread(target=_worker, args=("personal", "From personal"))
+    t1.start()
+    t2.start()
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline and len(list_queued_prompts(chat_url=CHAT_A)) < 2:
+        time.sleep(0.02)
+    blocker.release()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+
+    assert len(seen) == 2
+    assert all(role == "leader" and coalesced is False and count == 1 for _, role, coalesced, count in seen)
+
+
+def test_notify_file_unicode_error_and_explicit_dash_stdin_with_structured(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+
+    cfg = _make_cfg(tmp_path, monkeypatch)
+    _patch_network(monkeypatch)
+    bad_file = tmp_path / "binary.bin"
+    bad_file.write_bytes(b"\xff\xfe\x00\x80")
+
+    with pytest.raises(GemdelegateError) as exc_info:
+        execute_notify(cfg, prompt_file=bad_file, chat_url=CHAT_A, backend=FakeBackend(chunks=["ok"]))
+    assert exc_info.value.code == "INVALID_INPUT"
+
+    be = FakeBackend(chunks=["Ack"], chat_url=CHAT_A)
+    res = execute_notify(
+        cfg,
+        message="-",
+        status="failed",
+        task_id="t55",
+        chat_url=CHAT_A,
+        stdin=io.StringIO("Detailed failure output\n"),
+        backend=be,
+    )
+    assert res.response == "Ack"
+    assert "[worker notify] status=failed task_id=t55" in be.calls[0]["prompt"]
+    assert "Detailed failure output" in be.calls[0]["prompt"]
