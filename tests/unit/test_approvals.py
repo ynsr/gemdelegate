@@ -931,7 +931,9 @@ def test_log_audit_captures_bounded_snippet_and_diagnostics_on_halt(tmp_path: Pa
     decision = tracker.evaluate(card)
     assert decision.action == "halt"
 
-    long_text = "EvilApp wants to run evil_tool " + ("x" * 500)
+    long_text = (
+        "EvilApp wants to run evil_tool for user@example.com token=supersecret123 " + ("detail " * 80)
+    )
     audit_path = tracker.log_audit(
         "work",
         "task-999",
@@ -946,6 +948,10 @@ def test_log_audit_captures_bounded_snippet_and_diagnostics_on_halt(tmp_path: Pa
     assert rec["card_text_snippet"].endswith("...")
     assert len(rec["card_text_snippet"]) <= 243
     assert rec["card_text_snippet"].startswith("EvilApp wants to run evil_tool")
+    assert "user@example.com" not in rec["card_text_snippet"]
+    assert "[email]" in rec["card_text_snippet"]
+    assert "supersecret123" not in rec["card_text_snippet"]
+    assert "[redacted]" in rec["card_text_snippet"]
 
 
 def test_handle_approval_card_treats_zero_buttons_after_click_as_resolved(

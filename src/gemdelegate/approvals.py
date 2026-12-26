@@ -15,6 +15,7 @@ from typing import Any, Literal, NamedTuple
 
 from .config import ApprovalMode, ApprovalsConfig, state_dir
 from .dom_extract import click_locator_resilient, try_js_click_if_actionable
+from .dom_inspect import _redact
 from .errors import GemdelegateError
 
 APPROVALS_AUDIT_FILENAME = "approvals_audit.jsonl"
@@ -40,8 +41,9 @@ _MCP_TOOL_RE = re.compile(r"\b([A-Za-z0-9_-]+__[A-Za-z0-9_-]+)\b")
 
 _ALLOW_WORD_RE = re.compile(r"\ballow\b", re.IGNORECASE)
 _NEGATIVE_ALLOW_RE = re.compile(r"(?i)\b(?:don['’]?t|do\s+not|disallow|not\s+allow|never)\b")
+# English-only assumption, consistent with card app/tool regexes above.
 _ACTIONABLE_APPROVAL_BUTTON_RE = re.compile(
-    r"\b(?:allow|deny|disallow|approve|reject|decline)\b",
+    r"\b(?:allow|deny|disallow|approve|reject|decline|confirm|accept|authorize|permit|grant)\b",
     re.IGNORECASE,
 )
 _AUDIT_CARD_TEXT_MAX_CHARS = 240
@@ -64,7 +66,7 @@ def _normalize_space(text: str) -> str:
 
 
 def _card_text_snippet(text: str | None, max_chars: int = _AUDIT_CARD_TEXT_MAX_CHARS) -> str:
-    normalized = _normalize_space(text or "")
+    normalized = _normalize_space(_redact(text or ""))
     if len(normalized) <= max_chars:
         return normalized
     return normalized[:max_chars].rstrip() + "..."
@@ -286,7 +288,13 @@ async def _is_card_resolved_or_inactive(card_loc: Any) -> bool:
     return not _has_actionable_approval_button(await _collect_enabled_buttons(card_loc))
 
 
-async def _find_visible_card(page: Any, selectors: tuple[str, ...]) -> tuple[Any, str] | None:
+async def _find_visible_cards(
+    page: Any,
+    selectors: tuple[str, ...],
+    *,
+    stop_after_first: bool = False,
+) -> list[tuple[Any, str, list[tuple[str, Any]]]]:
+    matches: list[tuple[Any, str, list[tuple[str, Any]]]] = []
     for sel in selectors:
         with contextlib.suppress(Exception):
             group = page.locator(sel)
@@ -294,13 +302,30 @@ async def _find_visible_card(page: Any, selectors: tuple[str, ...]) -> tuple[Any
                 count = await group.count()
                 for idx in range(count):
                     loc = group.nth(idx)
-                    if await loc.is_visible() and not await _is_card_resolved_or_inactive(loc):
-                        return loc, sel
+                    if not await loc.is_visible():
+                        continue
+                    btns = await _collect_enabled_buttons(loc)
+                    if _has_actionable_approval_button(btns):
+                        matches.append((loc, sel, btns))
+                        if stop_after_first:
+                            return matches
                 continue
             loc = group.first
-            if await loc.is_visible() and not await _is_card_resolved_or_inactive(loc):
-                return loc, sel
-    return None
+            if await loc.is_visible():
+                btns = await _collect_enabled_buttons(loc)
+                if _has_actionable_approval_button(btns):
+                    matches.append((loc, sel, btns))
+                    if stop_after_first:
+                        return matches
+    return matches
+
+
+async def _find_visible_card(page: Any, selectors: tuple[str, ...]) -> tuple[Any, str] | None:
+    matches = await _find_visible_cards(page, selectors, stop_after_first=True)
+    if not matches:
+        return None
+    loc, sel, _btns = matches[0]
+    return loc, sel
 
 
 async def handle_approval_card(
@@ -319,29 +344,39 @@ async def handle_approval_card(
     False if no card is currently visible. Raises GemdelegateError("UNRECOGNIZED_CARD")
     on any fail-closed halt or manual timeout.
     """
-    found = await _find_visible_card(page, approval_card_selectors)
-    if found is None:
+    candidates = await _find_visible_cards(page, approval_card_selectors)
+    if not candidates:
         return False
-    card_loc, matched_selector = found
 
-    async def _read_card_snapshot() -> tuple[str, list[tuple[str, Any]]]:
-        text = ""
+    card_loc: Any = None
+    matched_selector = ""
+    card_text = ""
+    btn_elements: list[tuple[str, Any]] = []
+    for cand_loc, cand_sel, cand_btns in candidates:
+        cand_text = ""
         with contextlib.suppress(Exception):
-            text = str(await card_loc.inner_text()).strip()
-        return text, await _collect_enabled_buttons(card_loc)
+            cand_text = str(await cand_loc.inner_text()).strip()
+        cand_btn_elements = cand_btns
+        if not cand_text:
+            retry_s = min(max(poll_interval_ms, 10), 150) / 1000.0
+            await sleep_fn(retry_s)
+            still_visible = False
+            with contextlib.suppress(Exception):
+                still_visible = bool(await cand_loc.is_visible())
+            if not still_visible:
+                continue
+            with contextlib.suppress(Exception):
+                cand_text = str(await cand_loc.inner_text()).strip()
+            cand_btn_elements = await _collect_enabled_buttons(cand_loc)
+        if not cand_text or not _has_actionable_approval_button(cand_btn_elements):
+            continue
+        card_loc = cand_loc
+        matched_selector = cand_sel
+        card_text = cand_text
+        btn_elements = cand_btn_elements
+        break
 
-    card_text, btn_elements = await _read_card_snapshot()
-    if not card_text:
-        retry_s = min(max(poll_interval_ms, 10), 150) / 1000.0
-        await sleep_fn(retry_s)
-        still_visible = False
-        with contextlib.suppress(Exception):
-            still_visible = bool(await card_loc.is_visible())
-        if not still_visible:
-            return False
-        card_text, btn_elements = await _read_card_snapshot()
-
-    if not card_text or not _has_actionable_approval_button(btn_elements):
+    if card_loc is None:
         return False
 
     card = parse_card_from_text_and_buttons(
