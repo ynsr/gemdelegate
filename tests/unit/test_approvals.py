@@ -482,6 +482,9 @@ def test_handle_approval_card_foreign_halts_and_audits(tmp_path, monkeypatch):
     rec = json.loads(audit.strip().splitlines()[-1])
     assert rec["action"] == "halt"
     assert rec["app_name"] == "ForeignCalendar"
+    assert rec["matched_selector"] == '[data-test-id="mcp-approval-card"]'
+    assert rec["buttons"] == ["Deny", "Allow once", "Always allow"]
+    assert "ForeignCalendar" in rec["card_text_snippet"]
 
 
 def test_handle_approval_card_manual_waits_and_times_out(tmp_path, monkeypatch):
@@ -538,6 +541,9 @@ def test_handle_approval_card_manual_waits_and_times_out(tmp_path, monkeypatch):
     assert audit_records[1]["action"] == "halt"
     assert audit_records[1]["reason"] == "manual approval timed out"
     assert audit_records[1]["task_id"] == "t-timeout"
+    assert audit_records[1]["matched_selector"] == '[data-test-id="mcp-approval-card"]'
+    assert audit_records[1]["buttons"] == ["Deny", "Allow once", "Always allow"]
+    assert "Gembridge" in audit_records[1]["card_text_snippet"]
 
 
 # ---------------------------------------------------------------------------
@@ -915,4 +921,121 @@ def test_handle_approval_card_polls_before_js_fallback_avoiding_double_click(
     )
     assert handled is True
     assert card.resolved is True
+    assert card.allow_btn.calls == ["click(force=False)"]
+
+
+def test_log_audit_captures_bounded_snippet_and_diagnostics_on_halt(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("GEMDELEGATE_STATE_DIR", str(tmp_path / "state"))
+    tracker = ApprovalTracker(ApprovalsConfig())
+    card = CardInfo("EvilApp", "evil_tool", ("Deny", "Always allow"))
+    decision = tracker.evaluate(card)
+    assert decision.action == "halt"
+
+    long_text = (
+        "EvilApp wants to run evil_tool for user@example.com token=supersecret123 " + ("detail " * 80)
+    )
+    audit_path = tracker.log_audit(
+        "work",
+        "task-999",
+        card,
+        decision,
+        matched_selector="remy-confirmation-card-v2",
+        card_text=long_text,
+    )
+    rec = json.loads(audit_path.read_text(encoding="utf-8").strip().splitlines()[-1])
+    assert rec["matched_selector"] == "remy-confirmation-card-v2"
+    assert rec["buttons"] == ["Deny", "Always allow"]
+    assert rec["card_text_snippet"].endswith("...")
+    assert len(rec["card_text_snippet"]) <= 243
+    assert rec["card_text_snippet"].startswith("EvilApp wants to run evil_tool")
+    assert "user@example.com" not in rec["card_text_snippet"]
+    assert "[email]" in rec["card_text_snippet"]
+    assert "supersecret123" not in rec["card_text_snippet"]
+    assert "[redacted]" in rec["card_text_snippet"]
+
+
+def test_handle_approval_card_treats_zero_buttons_after_click_as_resolved(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv("GEMDELEGATE_STATE_DIR", str(tmp_path / "state"))
+
+    class _VanishingBtn:
+        def __init__(self, label: str, card: Any) -> None:
+            self._label = label
+            self._card = card
+            self.calls: list[str] = []
+
+        async def is_visible(self) -> bool:
+            return not self._card.buttons_removed
+
+        async def is_enabled(self, *, timeout: int | None = None) -> bool:
+            return not self._card.buttons_removed
+
+        async def is_disabled(self) -> bool:
+            return False
+
+        async def inner_text(self) -> str:
+            return self._label
+
+        async def click(self, *, timeout: int = 5000, force: bool = False) -> None:
+            self.calls.append(f"click(force={force})")
+            self._card.buttons_removed = True
+
+        async def evaluate(self, script: str, *, timeout: int | None = None) -> None:
+            self.calls.append(f"eval({script})")
+
+    class _BtnList:
+        def __init__(self, items: list[_VanishingBtn]) -> None:
+            self._items = items
+
+        async def count(self) -> int:
+            return len(self._items)
+
+        def nth(self, idx: int) -> _VanishingBtn:
+            return self._items[idx]
+
+    class _CardKeepingContainer:
+        def __init__(self) -> None:
+            self.buttons_removed = False
+            self.allow_btn = _VanishingBtn("Always allow", self)
+
+        async def is_visible(self) -> bool:
+            # Card container stays visible as historical card, but buttons disappear
+            return True
+
+        async def inner_text(self) -> str:
+            return "Gembridge wants to run tool files_read"
+
+        def locator(self, _sel: str) -> _BtnList:
+            return _BtnList([] if self.buttons_removed else [self.allow_btn])
+
+    card = _CardKeepingContainer()
+
+    class _CardGroup:
+        first = card
+
+        async def count(self) -> int:
+            return 1
+
+        def nth(self, _idx: int) -> _CardKeepingContainer:
+            return card
+
+    class _Page:
+        def locator(self, _sel: str) -> _CardGroup:
+            return _CardGroup()
+
+    async def _noop_sleep(_secs: float) -> None:
+        return None
+
+    tracker = ApprovalTracker(ApprovalsConfig(click_delay_ms=0))
+    handled = asyncio.run(
+        handle_approval_card(
+            _Page(),
+            ("remy-confirmation-card-v2",),
+            tracker,
+            profile="work",
+            sleep_fn=_noop_sleep,
+        )
+    )
+    assert handled is True
     assert card.allow_btn.calls == ["click(force=False)"]
