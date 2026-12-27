@@ -54,7 +54,7 @@ from .model_match import (
 )
 from .safety import read_identity_marker, verify_account_identity
 from .selectors import SelectorSet, build_selectors
-from .session import is_continuable_chat_url
+from .session import canonical_chat_url, is_continuable_chat_url
 
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 
@@ -1033,7 +1033,7 @@ class PlaywrightBackend(GeminiBackend):
                 )
 
                 def _norm_url(raw_u: str) -> str:
-                    return raw_u.strip().rstrip("/")
+                    return canonical_chat_url(raw_u) or raw_u.strip().rstrip("/")
 
                 def _on_expected_chat() -> bool:
                     if locked_chat_url is None:
@@ -1099,6 +1099,7 @@ class PlaywrightBackend(GeminiBackend):
                             or await self._any_visible_now(page, self.selectors.approval_card)
                         ):
                             composer = await self._first_visible(page, self.selectors.composer, timeout_ms=250)
+                            _require_expected_chat_url("after composer warm-up")
                             break
                         composer = await self._first_visible(
                             page, self.selectors.composer, timeout_ms=_remaining_warmup_ms()
@@ -1109,6 +1110,7 @@ class PlaywrightBackend(GeminiBackend):
                                 or await self._any_visible_now(page, self.selectors.tool_activity_indicator)
                                 or await self._any_visible_now(page, self.selectors.approval_card)
                             ):
+                                _require_expected_chat_url("after composer warm-up")
                                 break
                             await self._check_page_state(page, http_statuses)
                             diag = await self._collect_ui_diagnostics(
@@ -1240,6 +1242,7 @@ class PlaywrightBackend(GeminiBackend):
                         idle_deadline = time.monotonic() + wait_for_idle_s
                         idle_poll_s = max(poll_interval_ms, 250) / 1000.0
                         while True:
+                            _require_expected_chat_url("while waiting for chat idle")
                             is_streaming, _, _, _ = await self._probe_session_streaming(
                                 page,
                                 approval_tracker=None,

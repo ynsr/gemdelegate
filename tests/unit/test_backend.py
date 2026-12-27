@@ -4022,3 +4022,392 @@ def test_ask_chat_url_late_drift_before_submit_fails_closed(
         )
     assert exc_info.value.code == "CHAT_URL_MISMATCH"
     assert submit_calls == []
+
+
+@pytest.mark.parametrize(
+    "normalized_page_url",
+    [
+        "https://gemini.google.com/u/0/app/cbd009cb7e6ce0de",
+        "https://gemini.google.com/app/cbd009cb7e6ce0de?hl=en",
+        "https://GEMINI.GOOGLE.COM/u/1/app/cbd009cb7e6ce0de/?hl=en#top",
+    ],
+)
+def test_ask_chat_url_matches_canonical_url_variants(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, normalized_page_url: str
+) -> None:
+    import sys
+    import types
+
+    import gemdelegate.backend as backend_mod
+    from gemdelegate.backend import PlaywrightBackend
+    from gemdelegate.browser_cdp import BrowserMetadata
+    from gemdelegate.session import canonical_chat_url
+
+    target_url = "https://gemini.google.com/app/cbd009cb7e6ce0de"
+    assert canonical_chat_url(normalized_page_url) == target_url
+    assert canonical_chat_url("https://gemini.google.com/app") is None
+    assert canonical_chat_url("http://gemini.google.com/app/cbd009cb7e6ce0de") is None
+
+    goto_calls: list[str] = []
+    submit_calls: list[str] = []
+    responses: list[str] = []
+
+    class _FakeRespLoc:
+        def __init__(self, items: list[str]) -> None:
+            self._items = items
+
+        async def count(self) -> int:
+            return len(self._items)
+
+        def nth(self, idx: int) -> Any:
+            text = self._items[idx]
+
+            class _Item:
+                async def inner_text(self) -> str:
+                    return text
+
+            return _Item()
+
+    class _FakePage:
+        def __init__(self) -> None:
+            self.url = "about:blank"
+
+        async def goto(self, url: str, **_kw: object) -> None:
+            goto_calls.append(url)
+            self.url = normalized_page_url
+
+        def locator(self, sel: str) -> Any:
+            if "message-content" in sel or "model-response" in sel:
+                return _FakeRespLoc(responses)
+            return _FakeRespLoc([])
+
+        async def close(self) -> None:
+            return None
+
+    class _FakeBrowser:
+        async def close(self) -> None:
+            return None
+
+    class _FakeChromium:
+        executable_path = "/fake/chrome"
+
+        async def connect_over_cdp(self, _ws: str) -> _FakeBrowser:
+            return _FakeBrowser()
+
+    class _FakePW:
+        chromium = _FakeChromium()
+
+        async def __aenter__(self) -> _FakePW:
+            return self
+
+        async def __aexit__(self, *_a: object) -> None:
+            return None
+
+    fake_mod = types.ModuleType("playwright.async_api")
+    fake_mod.async_playwright = lambda: _FakePW()  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "playwright.async_api", fake_mod)
+    monkeypatch.setattr(
+        backend_mod,
+        "ensure_cdp_browser",
+        lambda *_a, **_kw: BrowserMetadata(
+            pid=1, ws_url="ws://127.0.0.1:9222/1", proxy_url="socks5://127.0.0.1:1", timezone="UTC"
+        ),
+    )
+
+    fake_page = _FakePage()
+
+    async def _fast_sleep(_d: float) -> None:
+        return None
+
+    be = PlaywrightBackend(sleep_fn=_fast_sleep, warmup_reloads=2, warmup_backoff_s=0.0)
+
+    async def _acq(*_a: object, **_kw: object) -> tuple[Any, bool]:
+        return fake_page, False
+
+    async def _noop(*_a: object, **_kw: object) -> None:
+        return None
+
+    async def _wait_ident(*_a: object, **_kw: object) -> str:
+        return "side@example.com"
+
+    async def _fv(_page: Any, sels: tuple[str, ...], timeout_ms: int = 3000) -> Any:
+        return object() if sels == be.selectors.composer else None
+
+    async def _any_vis(_page: Any, _sels: tuple[str, ...]) -> bool:
+        return False
+
+    async def _submit(_comp: Any, _send: Any, text: str) -> None:
+        submit_calls.append(text)
+        responses.append("Canonical reply")
+
+    monkeypatch.setattr(be, "_acquire_page", _acq)
+    monkeypatch.setattr(be, "_check_page_state", _noop)
+    monkeypatch.setattr(be, "_wait_for_page_identity", _wait_ident)
+    monkeypatch.setattr(be, "_handle_known_or_unknown_dialogs", _noop)
+    monkeypatch.setattr(be, "_first_visible", _fv)
+    monkeypatch.setattr(be, "_any_visible_now", _any_vis)
+    monkeypatch.setattr(be, "_submit_prompt", _submit)
+    monkeypatch.setattr(backend_mod, "prepare_composer_prompt", _noop)
+    monkeypatch.setattr(backend_mod, "ensure_ui_mode", _noop)
+
+    ans = asyncio.run(
+        be.ask(
+            prompt="[worker notify] hello",
+            profile_dir=tmp_path,
+            proxy_url="socks5://127.0.0.1:1",
+            timezone="UTC",
+            model=None,
+            chat_url=target_url,
+            timeout_s=5.0,
+            poll_interval_ms=5,
+            settle_ms=0,
+            headed=True,
+            max_concurrency=1,
+            page_load_timeout_s=30.0,
+        )
+    )
+    assert ans.response == "Canonical reply"
+    assert ans.chat_url == target_url
+    assert goto_calls == [target_url]
+    assert submit_calls == ["[worker notify] hello"]
+
+
+def test_ask_watch_existing_drift_during_warmup_composer_wait_fails_closed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import sys
+    import types
+
+    import gemdelegate.backend as backend_mod
+    from gemdelegate.backend import PlaywrightBackend
+    from gemdelegate.browser_cdp import BrowserMetadata
+
+    target_url = "https://gemini.google.com/app/cbd009cb7e6ce0de"
+    goto_calls: list[str] = []
+    probe_calls: list[str] = []
+
+    class _FakePage:
+        def __init__(self) -> None:
+            self.url = "about:blank"
+
+        async def goto(self, url: str, **_kw: object) -> None:
+            goto_calls.append(url)
+            self.url = url
+
+        async def close(self) -> None:
+            return None
+
+    class _FakeBrowser:
+        async def close(self) -> None:
+            return None
+
+    class _FakeChromium:
+        executable_path = "/fake/chrome"
+
+        async def connect_over_cdp(self, _ws: str) -> _FakeBrowser:
+            return _FakeBrowser()
+
+    class _FakePW:
+        chromium = _FakeChromium()
+
+        async def __aenter__(self) -> _FakePW:
+            return self
+
+        async def __aexit__(self, *_a: object) -> None:
+            return None
+
+    fake_mod = types.ModuleType("playwright.async_api")
+    fake_mod.async_playwright = lambda: _FakePW()  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "playwright.async_api", fake_mod)
+    monkeypatch.setattr(
+        backend_mod,
+        "ensure_cdp_browser",
+        lambda *_a, **_kw: BrowserMetadata(
+            pid=1, ws_url="ws://127.0.0.1:9222/1", proxy_url="socks5://127.0.0.1:1", timezone="UTC"
+        ),
+    )
+
+    fake_page = _FakePage()
+
+    async def _fast_sleep(_d: float) -> None:
+        return None
+
+    be = PlaywrightBackend(sleep_fn=_fast_sleep, warmup_reloads=1, warmup_backoff_s=0.0)
+
+    async def _acq(*_a: object, **_kw: object) -> tuple[Any, bool]:
+        return fake_page, False
+
+    async def _noop(*_a: object, **_kw: object) -> None:
+        return None
+
+    async def _wait_ident(*_a: object, **_kw: object) -> str:
+        return "side@example.com"
+
+    vis_checks = 0
+
+    async def _any_vis(_page: Any, sels: tuple[str, ...]) -> bool:
+        nonlocal vis_checks
+        if sels == be.selectors.stop_button:
+            vis_checks += 1
+            # Not busy on initial check, then busy after composer wait (when URL drifted).
+            return vis_checks % 2 == 0
+        return False
+
+    async def _fv(_page: Any, _sels: tuple[str, ...], timeout_ms: int = 3000) -> Any:
+        # Simulate SPA redirecting away during the composer wait.
+        fake_page.url = "https://gemini.google.com/app"
+        return None
+
+    async def _probe(*_a: object, **_kw: object) -> tuple[bool, int, str, str]:
+        probe_calls.append(fake_page.url)
+        return False, 1, "wrong chat text", ""
+
+    monkeypatch.setattr(be, "_acquire_page", _acq)
+    monkeypatch.setattr(be, "_check_page_state", _noop)
+    monkeypatch.setattr(be, "_wait_for_page_identity", _wait_ident)
+    monkeypatch.setattr(be, "_handle_known_or_unknown_dialogs", _noop)
+    monkeypatch.setattr(be, "_any_visible_now", _any_vis)
+    monkeypatch.setattr(be, "_first_visible", _fv)
+    monkeypatch.setattr(be, "_probe_session_streaming", _probe)
+    monkeypatch.setattr(backend_mod, "write_failure_diagnostic", _noop)
+
+    with pytest.raises(GemdelegateError) as exc_info:
+        asyncio.run(
+            be.ask(
+                prompt="[worker notify] hello",
+                profile_dir=tmp_path,
+                proxy_url="socks5://127.0.0.1:1",
+                timezone="UTC",
+                model=None,
+                chat_url=target_url,
+                watch_existing=True,
+                timeout_s=5.0,
+                poll_interval_ms=5,
+                settle_ms=0,
+                headed=True,
+                max_concurrency=1,
+                page_load_timeout_s=30.0,
+            )
+        )
+    assert exc_info.value.code == "CHAT_URL_MISMATCH"
+    assert goto_calls == [target_url, target_url]
+    assert probe_calls == []
+
+
+def test_ask_wait_for_idle_drift_fails_closed_before_profile_busy(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import sys
+    import types
+
+    import gemdelegate.backend as backend_mod
+    from gemdelegate.backend import PlaywrightBackend
+    from gemdelegate.browser_cdp import BrowserMetadata
+
+    target_url = "https://gemini.google.com/app/cbd009cb7e6ce0de"
+    submit_calls: list[str] = []
+
+    class _FakeRespLoc:
+        async def count(self) -> int:
+            return 0
+
+    class _FakePage:
+        def __init__(self) -> None:
+            self.url = "about:blank"
+
+        async def goto(self, url: str, **_kw: object) -> None:
+            self.url = url
+
+        def locator(self, _sel: str) -> Any:
+            return _FakeRespLoc()
+
+        async def close(self) -> None:
+            return None
+
+    class _FakeBrowser:
+        async def close(self) -> None:
+            return None
+
+    class _FakeChromium:
+        executable_path = "/fake/chrome"
+
+        async def connect_over_cdp(self, _ws: str) -> _FakeBrowser:
+            return _FakeBrowser()
+
+    class _FakePW:
+        chromium = _FakeChromium()
+
+        async def __aenter__(self) -> _FakePW:
+            return self
+
+        async def __aexit__(self, *_a: object) -> None:
+            return None
+
+    fake_mod = types.ModuleType("playwright.async_api")
+    fake_mod.async_playwright = lambda: _FakePW()  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "playwright.async_api", fake_mod)
+    monkeypatch.setattr(
+        backend_mod,
+        "ensure_cdp_browser",
+        lambda *_a, **_kw: BrowserMetadata(
+            pid=1, ws_url="ws://127.0.0.1:9222/1", proxy_url="socks5://127.0.0.1:1", timezone="UTC"
+        ),
+    )
+
+    fake_page = _FakePage()
+
+    async def _fast_sleep(_d: float) -> None:
+        return None
+
+    be = PlaywrightBackend(sleep_fn=_fast_sleep, warmup_reloads=1, warmup_backoff_s=0.0)
+
+    async def _acq(*_a: object, **_kw: object) -> tuple[Any, bool]:
+        return fake_page, False
+
+    async def _noop(*_a: object, **_kw: object) -> None:
+        return None
+
+    async def _wait_ident(*_a: object, **_kw: object) -> str:
+        return "side@example.com"
+
+    async def _fv(_page: Any, sels: tuple[str, ...], timeout_ms: int = 3000) -> Any:
+        return object() if sels == be.selectors.composer else None
+
+    async def _probe_streaming_then_drift(*_a: object, **_kw: object) -> tuple[bool, int, str, str]:
+        fake_page.url = "https://gemini.google.com/app/otherchat999"
+        return True, 1, "streaming...", ""
+
+    async def _submit(_comp: Any, _send: Any, text: str) -> None:
+        submit_calls.append(text)
+
+    monkeypatch.setattr(be, "_acquire_page", _acq)
+    monkeypatch.setattr(be, "_check_page_state", _noop)
+    monkeypatch.setattr(be, "_wait_for_page_identity", _wait_ident)
+    monkeypatch.setattr(be, "_handle_known_or_unknown_dialogs", _noop)
+    monkeypatch.setattr(be, "_first_visible", _fv)
+    monkeypatch.setattr(be, "_probe_session_streaming", _probe_streaming_then_drift)
+    monkeypatch.setattr(be, "_submit_prompt", _submit)
+    monkeypatch.setattr(backend_mod, "prepare_composer_prompt", _noop)
+    monkeypatch.setattr(backend_mod, "ensure_ui_mode", _noop)
+    monkeypatch.setattr(backend_mod, "write_failure_diagnostic", _noop)
+
+    with pytest.raises(GemdelegateError) as exc_info:
+        asyncio.run(
+            be.ask(
+                prompt="[worker notify] hello",
+                profile_dir=tmp_path,
+                proxy_url="socks5://127.0.0.1:1",
+                timezone="UTC",
+                model=None,
+                chat_url=target_url,
+                wait_for_idle_s=5.0,
+                timeout_s=5.0,
+                poll_interval_ms=5,
+                settle_ms=0,
+                headed=True,
+                max_concurrency=1,
+                page_load_timeout_s=30.0,
+            )
+        )
+    assert exc_info.value.code == "CHAT_URL_MISMATCH"
+    assert submit_calls == []

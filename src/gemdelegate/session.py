@@ -16,7 +16,7 @@ from urllib.parse import urlparse
 from .config import config_dir
 from .errors import GemdelegateError
 
-_CHAT_PATH_RE = re.compile(r"^/(?:u/\d+/)?app/[A-Za-z0-9_-]+/?$")
+_CHAT_PATH_RE = re.compile(r"^/(?:u/\d+/)?app/([A-Za-z0-9_-]+)/?$")
 _SAFE_SLUG_RE = re.compile(r"[^A-Za-z0-9_-]+")
 
 
@@ -39,17 +39,25 @@ def _utc_iso() -> str:
     )
 
 
-def is_continuable_chat_url(url: str) -> bool:
-    """Return True if *url* points to a specific Gemini conversation (not bare /app)."""
+def canonical_chat_url(url: str) -> str | None:
+    """Return canonical ``https://gemini.google.com/app/<id>`` for a continuable chat URL, else None."""
     if not isinstance(url, str):
-        return False
+        return None
     stripped = url.strip()
     if not stripped:
-        return False
+        return None
     parsed = urlparse(stripped)
-    if parsed.scheme != "https" or parsed.netloc.lower() != "gemini.google.com":
-        return False
-    return bool(_CHAT_PATH_RE.fullmatch(parsed.path))
+    if parsed.scheme.lower() != "https" or parsed.netloc.lower() != "gemini.google.com":
+        return None
+    match = _CHAT_PATH_RE.fullmatch(parsed.path)
+    if not match:
+        return None
+    return f"https://gemini.google.com/app/{match.group(1)}"
+
+
+def is_continuable_chat_url(url: str) -> bool:
+    """Return True if *url* points to a specific Gemini conversation (not bare /app)."""
+    return canonical_chat_url(url) is not None
 
 
 def _normalize_repo_key(repo_path: str | None) -> str:
