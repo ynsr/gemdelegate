@@ -54,7 +54,7 @@ from .model_match import (
 )
 from .safety import read_identity_marker, verify_account_identity
 from .selectors import SelectorSet, build_selectors
-from .session import is_continuable_chat_url
+from .session import canonical_chat_url, is_continuable_chat_url
 
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 
@@ -134,7 +134,7 @@ def _is_target_closed_error(exc: Exception) -> bool:
 def _is_recoverable_warmup_error(exc: GemdelegateError) -> bool:
     """Return True if a pre-submit startup error reflects incomplete cold-page hydration."""
     msg = exc.message.lower()
-    if exc.code == "UI_SELECTOR_FAILED":
+    if exc.code in ("UI_SELECTOR_FAILED", "CHAT_URL_MISMATCH"):
         return True
     if exc.code == "ACCOUNT_MISMATCH":
         return _WARMUP_IDENTITY_MISSING_MARKER in msg
@@ -1027,8 +1027,31 @@ class PlaywrightBackend(GeminiBackend):
                     resp_handler = _on_response
                     page.on("response", _on_response)
 
-                target_url = chat_url or GEMINI_APP_URL
-                initial_page_url = str(getattr(page, "url", "")).rstrip("/")
+                target_url = chat_url.strip() if chat_url else GEMINI_APP_URL
+                locked_chat_url: str | None = (
+                    target_url if (chat_url and is_continuable_chat_url(target_url)) else None
+                )
+
+                def _norm_url(raw_u: str) -> str:
+                    return canonical_chat_url(raw_u) or raw_u.strip().rstrip("/")
+
+                def _on_expected_chat() -> bool:
+                    if locked_chat_url is None:
+                        return True
+                    return _norm_url(str(getattr(page, "url", ""))) == _norm_url(locked_chat_url)
+
+                def _require_expected_chat_url(stage: str) -> None:
+                    if locked_chat_url is None or _on_expected_chat():
+                        return
+                    actual_url = str(getattr(page, "url", "")).strip() or "<empty>"
+                    raise GemdelegateError(
+                        "CHAT_URL_MISMATCH",
+                        f"expected target chat_url {locked_chat_url!r} {stage}, "
+                        f"but page.url is {actual_url!r}",
+                        "verify the Gemini chat still exists or retry without --chat-url to start a new session",
+                    )
+
+                initial_page_url = _norm_url(str(getattr(page, "url", "")))
                 max_warmup_reloads = self.warmup_reloads
                 warmup_deadline = time.monotonic() + max(1.0, page_load_timeout_s)
                 composer: Any = None
@@ -1047,7 +1070,7 @@ class PlaywrightBackend(GeminiBackend):
                         goto_timeout_s = page_load_timeout_s if warmup_attempt == 0 else min(
                             page_load_timeout_s, remaining_budget_s
                         )
-                        if warmup_attempt > 0 or initial_page_url != target_url.rstrip("/"):
+                        if warmup_attempt > 0 or initial_page_url != _norm_url(target_url):
                             try:
                                 await page.goto(
                                     target_url,
@@ -1067,6 +1090,7 @@ class PlaywrightBackend(GeminiBackend):
                             http_statuses=http_statuses,
                         )
                         await self._handle_known_or_unknown_dialogs(page)
+                        _require_expected_chat_url("after page hydration")
 
                         composer_started = time.monotonic()
                         if watch_existing and (
@@ -1075,6 +1099,7 @@ class PlaywrightBackend(GeminiBackend):
                             or await self._any_visible_now(page, self.selectors.approval_card)
                         ):
                             composer = await self._first_visible(page, self.selectors.composer, timeout_ms=250)
+                            _require_expected_chat_url("after composer warm-up")
                             break
                         composer = await self._first_visible(
                             page, self.selectors.composer, timeout_ms=_remaining_warmup_ms()
@@ -1085,6 +1110,7 @@ class PlaywrightBackend(GeminiBackend):
                                 or await self._any_visible_now(page, self.selectors.tool_activity_indicator)
                                 or await self._any_visible_now(page, self.selectors.approval_card)
                             ):
+                                _require_expected_chat_url("after composer warm-up")
                                 break
                             await self._check_page_state(page, http_statuses)
                             diag = await self._collect_ui_diagnostics(
@@ -1130,6 +1156,7 @@ class PlaywrightBackend(GeminiBackend):
                                     is_option_enabled=self._is_option_enabled,
                                     picker_timeout_ms=_remaining_warmup_ms(),
                                 )
+                        _require_expected_chat_url("after composer warm-up")
                         break
                     except GemdelegateError as exc:
                         if (
@@ -1215,6 +1242,7 @@ class PlaywrightBackend(GeminiBackend):
                         idle_deadline = time.monotonic() + wait_for_idle_s
                         idle_poll_s = max(poll_interval_ms, 250) / 1000.0
                         while True:
+                            _require_expected_chat_url("while waiting for chat idle")
                             is_streaming, _, _, _ = await self._probe_session_streaming(
                                 page,
                                 approval_tracker=None,
@@ -1244,6 +1272,7 @@ class PlaywrightBackend(GeminiBackend):
                             "prompt composer not found",
                             "verify session with `gmd status`",
                         )
+                    _require_expected_chat_url("before preparing prompt")
                     await prepare_composer_prompt(
                         page,
                         composer,
@@ -1253,22 +1282,17 @@ class PlaywrightBackend(GeminiBackend):
                     )
                     await self._pre_submit_delay()
                     send_btn = await self._first_visible(page, self.selectors.send_button, timeout_ms=3000)
+                    _require_expected_chat_url("before submitting prompt")
                     await self._submit_prompt(composer, send_btn, submit_text)
 
                 started_at = time.monotonic()
                 hard_deadline = started_at + max_task_duration_s if max_task_duration_s > 0.0 else None
                 deadline = started_at + (max(nudge_wait_s, 0.0) if nudged else timeout_s)
                 last_change = started_at
-                locked_chat_url: str | None = (
-                    chat_url.strip() if (chat_url and is_continuable_chat_url(chat_url)) else None
-                )
                 last_notified_url = ""
                 reloaded_once = False
                 tab_recoveries = 0
                 stability = ReplyStability()
-
-                def _norm_url(raw_u: str) -> str:
-                    return raw_u.strip().rstrip("/")
 
                 def _continuable_url() -> str | None:
                     if locked_chat_url is not None:
@@ -1289,11 +1313,6 @@ class PlaywrightBackend(GeminiBackend):
                         last_notified_url = cur_u
                         if on_chat_url is not None:
                             on_chat_url(cur_u)
-
-                def _on_expected_chat() -> bool:
-                    if locked_chat_url is None:
-                        return True
-                    return _norm_url(str(getattr(page, "url", ""))) == _norm_url(locked_chat_url)
 
                 async def _reload_and_recover(reload_url: str) -> tuple[AskResponse | None, str | None]:
                     assert page is not None
@@ -1667,7 +1686,10 @@ class PlaywrightBackend(GeminiBackend):
                     "RESPONSE_TIMEOUT", f"Gemini response timed out after {timeout_s}s", "increase --timeout"
                 )
             except GemdelegateError as exc:
-                if exc.code in {"UI_SELECTOR_FAILED", "GATE_MISMATCH", "ACCOUNT_MISMATCH"} and page is not None:
+                if (
+                    exc.code in {"UI_SELECTOR_FAILED", "GATE_MISMATCH", "ACCOUNT_MISMATCH", "CHAT_URL_MISMATCH"}
+                    and page is not None
+                ):
                     await write_failure_diagnostic(
                         page,
                         error_code=exc.code,
