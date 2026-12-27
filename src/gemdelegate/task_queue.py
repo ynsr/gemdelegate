@@ -11,7 +11,8 @@ import secrets
 import tempfile
 import time
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
+from urllib.parse import urlparse
 
 import httpx
 import pydantic
@@ -138,7 +139,7 @@ def map_repo_to_gembridge_path(
             continue
         resolved_root = Path(root_dir).expanduser().resolve()
         candidates.append((len(resolved_root.parts), prefix, resolved_root))
-    candidates.sort(key=lambda item: item[0], reverse=True)
+    candidates.sort(key=lambda item: (item[0], 1 if not item[1] else 0), reverse=True)
 
     for _, prefix, resolved_root in candidates:
         if resolved_repo == resolved_root or resolved_root in resolved_repo.parents:
@@ -464,3 +465,120 @@ def check_gembridge_health(
         return False, f"HTTP {resp.status_code} ({url})"
     except (httpx.HTTPError, OSError) as exc:
         return False, f"unreachable ({url}): {exc}"
+
+
+def derive_gembridge_overview_url(health_url: str) -> str:
+    """Derive the GemBridge loopback overview endpoint from the configured health URL."""
+    parsed = urlparse(health_url)
+    if parsed.scheme and parsed.netloc:
+        return f"{parsed.scheme}://{parsed.netloc}/_local/api/overview"
+    return "http://127.0.0.1:8787/_local/api/overview"
+
+
+def parse_gembridge_workspace_roots(payload: Any) -> dict[str, str] | None:
+    """Extract primary workspace_root and @alias extra_roots from a GemBridge overview payload."""
+    if not isinstance(payload, dict):
+        return None
+    raw_root = payload.get("workspace_root")
+    if not isinstance(raw_root, str) or not raw_root.strip():
+        return None
+    roots: dict[str, str] = {"": raw_root.strip()}
+
+    raw_extra = payload.get("extra_roots")
+    if isinstance(raw_extra, dict):
+        for alias, path in raw_extra.items():
+            if not isinstance(alias, str) or not isinstance(path, str):
+                continue
+            clean_alias = alias.strip().lstrip("@").rstrip("/")
+            clean_path = path.strip()
+            if clean_alias and clean_path:
+                roots[f"@{clean_alias}"] = clean_path
+
+    raw_mounts = payload.get("extra_mounts")
+    if isinstance(raw_mounts, list):
+        for mount in raw_mounts:
+            if not isinstance(mount, dict):
+                continue
+            alias = mount.get("alias")
+            path = mount.get("path")
+            if not isinstance(alias, str) or not isinstance(path, str):
+                continue
+            clean_alias = alias.strip().lstrip("@").rstrip("/")
+            clean_path = path.strip()
+            if clean_alias and clean_path and f"@{clean_alias}" not in roots:
+                roots[f"@{clean_alias}"] = clean_path
+
+    return roots
+
+
+def fetch_gembridge_workspace_roots(
+    health_url: str,
+    timeout_s: float = 2.0,
+    transport: httpx.BaseTransport | None = None,
+) -> tuple[dict[str, str] | None, str]:
+    """Fetch live workspace_root and extra_roots from GemBridge's local overview API."""
+    url = derive_gembridge_overview_url(health_url)
+    try:
+        with httpx.Client(timeout=timeout_s, transport=transport, trust_env=False) as client:
+            resp = client.get(url)
+        if 200 <= resp.status_code < 300:
+            roots = parse_gembridge_workspace_roots(resp.json())
+            if roots is not None:
+                return roots, f"HTTP {resp.status_code} ({url})"
+            return None, f"no workspace_root in response ({url})"
+        return None, f"HTTP {resp.status_code} ({url})"
+    except (httpx.HTTPError, OSError, ValueError) as exc:
+        return None, f"unreachable ({url}): {exc}"
+
+
+def normalize_workspace_roots(roots: dict[str, str]) -> dict[str, str]:
+    """Normalize root prefixes and resolve filesystem paths for drift comparison."""
+    normalized: dict[str, str] = {}
+    for prefix, root_dir in roots.items():
+        if not root_dir or not root_dir.strip():
+            continue
+        key = prefix.strip().rstrip("/")
+        normalized[key] = str(Path(root_dir.strip()).expanduser().resolve())
+    return normalized
+
+
+def detect_workspace_roots_drift(
+    configured: dict[str, str],
+    live: dict[str, str],
+) -> list[str]:
+    """Compare configured mcp.workspace_roots against GemBridge's live roots."""
+    cfg_norm = normalize_workspace_roots(configured)
+    live_norm = normalize_workspace_roots(live)
+    drifts: list[str] = []
+    for key in sorted(set(cfg_norm) | set(live_norm)):
+        label = 'primary ("")' if key == "" else key
+        in_cfg = key in cfg_norm
+        in_live = key in live_norm
+        if in_cfg and not in_live:
+            drifts.append(f"{label}: configured={cfg_norm[key]} (not mounted in GemBridge)")
+        elif in_live and not in_cfg:
+            drifts.append(f"{label}: GemBridge={live_norm[key]} (missing from config)")
+        elif cfg_norm[key] != live_norm[key]:
+            drifts.append(f"{label}: configured={cfg_norm[key]} != GemBridge={live_norm[key]}")
+    return drifts
+
+
+def resolve_workspace_roots(
+    configured: dict[str, str],
+    *,
+    health_url: str,
+    timeout_s: float = 2.0,
+    transport: httpx.BaseTransport | None = None,
+) -> tuple[dict[str, str], list[str], bool]:
+    """Resolve effective workspace roots, preferring GemBridge's live mounts and reporting drift."""
+    live_roots, _detail = fetch_gembridge_workspace_roots(
+        health_url,
+        timeout_s=timeout_s,
+        transport=transport,
+    )
+    if live_roots is None:
+        return dict(configured), [], False
+    if not configured:
+        return live_roots, [], True
+    drift = detect_workspace_roots_drift(configured, live_roots)
+    return live_roots, drift, True

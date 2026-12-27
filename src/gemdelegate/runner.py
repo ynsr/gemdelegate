@@ -52,6 +52,7 @@ from .task_queue import (
     get_task,
     read_task_report,
     reopen_task,
+    resolve_workspace_roots,
     touch_task_activity,
 )
 from .timezone import resolve_expected_country, resolve_expected_timezone, verify_timezone
@@ -181,6 +182,7 @@ class _TurnContext:
     save_session_state: bool
     no_nudge: bool
     repo_path: str | None
+    workspace_roots: dict[str, str]
     dump_dom: Path | None
     on_start: Callable[[str | None, str, str, str | None, str | None], None] | None
     on_task: Callable[[str, int], None] | None
@@ -279,7 +281,7 @@ def _run_turn(
             task = enqueue_task(
                 raw_prompt,
                 repo_path=repo_p,
-                workspace_roots=ctx.cfg.mcp.workspace_roots,
+                workspace_roots=ctx.workspace_roots,
                 ttl_s=ctx.task_ttl_s,
             )
         if captured_task_id is not None and (not captured_task_id or captured_task_id[-1] != task.task_id):
@@ -576,6 +578,7 @@ def execute_ask(
         cwd=cwd,
     )
     use_mcp = cfg.mcp.enabled and not no_prefix
+    effective_workspace_roots: dict[str, str] = dict(cfg.mcp.workspace_roots)
     if use_mcp:
         hub_ok, hub_detail = check_gembridge_health(cfg.mcp.gembridge_health_url, transport=hub_transport)
         if not hub_ok:
@@ -590,6 +593,18 @@ def execute_ask(
                     "MCP_UNAVAILABLE",
                     f"GemBridge MCP hub unavailable: {hub_detail}",
                     "start GemBridge or pass --allow-dom-fallback",
+                )
+        else:
+            effective_workspace_roots, drift, _from_live = resolve_workspace_roots(
+                cfg.mcp.workspace_roots,
+                health_url=cfg.mcp.gembridge_health_url,
+                transport=hub_transport,
+            )
+            if drift:
+                print(
+                    "warning: mcp.workspace_roots drifts from GemBridge "
+                    f"({'; '.join(drift)}); using GemBridge live roots",
+                    file=sys.stderr,
                 )
 
     queue_chat_url: str | None = None
@@ -735,6 +750,7 @@ def execute_ask(
                 save_session_state=not skip_ui_mode,
                 no_nudge=no_nudge,
                 repo_path=prepared.repo_path,
+                workspace_roots=effective_workspace_roots,
                 dump_dom=dump_dom,
                 on_start=on_start,
                 on_task=on_task,

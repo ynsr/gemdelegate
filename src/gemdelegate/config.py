@@ -198,9 +198,7 @@ class McpConfig(pydantic.BaseModel):
     app_mention: str = "@Gembridge"
     gembridge_health_url: str = "http://127.0.0.1:8787/health"
     task_ttl_s: int = 7200
-    workspace_roots: dict[str, str] = pydantic.Field(
-        default_factory=lambda: {"": "~/projects", "@dev": "~/dev"}
-    )
+    workspace_roots: dict[str, str] = pydantic.Field(default_factory=dict)
     nudge_enabled: bool = True
     nudge_wait_s: float = 30.0
     acceptance_timeout_s: float = 120.0

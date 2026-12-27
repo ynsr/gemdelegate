@@ -218,7 +218,9 @@ def test_save_config_sets_0600_permissions(monkeypatch, tmp_path):
 
 
 def test_mcp_default_task_ttl_is_2_hours() -> None:
-    assert McpConfig().task_ttl_s == 7200
+    mcp = McpConfig()
+    assert mcp.task_ttl_s == 7200
+    assert mcp.workspace_roots == {}
 
 
 def test_new_default_timeouts_delays_and_mode() -> None:
