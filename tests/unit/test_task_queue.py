@@ -284,7 +284,11 @@ def test_fetch_and_resolve_workspace_roots_and_drift_detection(tmp_path) -> None
     assert map_repo_to_gembridge_path(proj_repo, roots) == ("projects/personal/gemdelegate", True)
     assert map_repo_to_gembridge_path(win_repo, roots) == ("@win10/repo", True)
 
-    # Empty configured roots auto-discover live roots with zero drift
+    # Equal-depth tie-break prefers primary ("") over @alias, and ignores whitespace-only root_dir
+    tied_roots = {"@dup": str(home), "": str(home), "@blank": "   "}
+    assert map_repo_to_gembridge_path(dev_repo, tied_roots) == ("dev/agents/hermes", True)
+
+    # Empty or blank-only configured roots auto-discover live roots with zero drift
     eff_auto, drift_auto, from_live = resolve_workspace_roots(
         {},
         health_url="http://127.0.0.1:8787/health",
@@ -293,6 +297,15 @@ def test_fetch_and_resolve_workspace_roots_and_drift_detection(tmp_path) -> None
     assert from_live is True
     assert drift_auto == []
     assert eff_auto == {"": str(home), "@win10": str(win10)}
+
+    eff_blank, drift_blank, from_live_blank = resolve_workspace_roots(
+        {"": "   ", "@dev": ""},
+        health_url="http://127.0.0.1:8787/health",
+        transport=live_transport,
+    )
+    assert from_live_blank is True
+    assert drift_blank == []
+    assert eff_blank == {"": str(home), "@win10": str(win10)}
 
     # Matching configured roots produce zero drift
     assert detect_workspace_roots_drift({"": str(home), "@win10": str(win10)}, roots) == []
@@ -330,6 +343,22 @@ def test_fetch_and_resolve_workspace_roots_and_drift_detection(tmp_path) -> None
     )
     assert roots_err is None
     assert "unreachable" in err_detail
+
+    # Non-2xx and invalid JSON responses report distinct diagnostics (not unreachable)
+    roots_500, detail_500 = fetch_gembridge_workspace_roots(
+        "http://127.0.0.1:8787/health",
+        transport=httpx.MockTransport(lambda _req: httpx.Response(500, text="internal error")),
+    )
+    assert roots_500 is None
+    assert "HTTP 500" in detail_500
+
+    roots_bad_json, detail_bad_json = fetch_gembridge_workspace_roots(
+        "http://127.0.0.1:8787/health",
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200, text="<html>not json</html>")),
+    )
+    assert roots_bad_json is None
+    assert "invalid JSON response" in detail_bad_json
+    assert "unreachable" not in detail_bad_json
 
 
 def test_runner_auto_discovers_and_warns_on_workspace_roots_drift(tmp_path, monkeypatch, capsys) -> None:
@@ -411,3 +440,35 @@ def test_runner_auto_discovers_and_warns_on_workspace_roots_drift(tmp_path, monk
     assert "@dev" in err2
     assert "Workspace: dev/agents/hermes" in seen_prompts[-1]
     assert "Workspace: @dev/" not in seen_prompts[-1]
+
+    # Case 3: repo outside live GemBridge roots emits accurate GemBridge warning
+    outside_repo = tmp_path / "outside"
+    outside_repo.mkdir()
+    cfg.mcp.workspace_roots = {}
+    execute_ask(
+        cfg,
+        prompt_arg="Check outside repo",
+        repo_path=outside_repo,
+        backend=_StubBackend(),
+        geoip_transport=geo,
+        hub_transport=hub,
+    )
+    err3 = capsys.readouterr().err
+    assert "outside GemBridge workspace_roots" in err3
+
+    # Case 4: overview unavailable with empty config warns about missing live roots
+    def _no_overview(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/health":
+            return httpx.Response(200, json={"ok": True})
+        return httpx.Response(404)
+
+    execute_ask(
+        cfg,
+        prompt_arg="Check without overview",
+        repo_path=repo,
+        backend=_StubBackend(),
+        geoip_transport=geo,
+        hub_transport=httpx.MockTransport(_no_overview),
+    )
+    err4 = capsys.readouterr().err
+    assert "GemBridge live workspace_roots unavailable" in err4

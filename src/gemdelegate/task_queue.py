@@ -135,10 +135,11 @@ def map_repo_to_gembridge_path(
     resolved_repo = repo_path.expanduser().resolve()
     candidates: list[tuple[int, str, Path]] = []
     for prefix, root_dir in workspace_roots.items():
-        if not root_dir:
+        if not root_dir or not root_dir.strip():
             continue
-        resolved_root = Path(root_dir).expanduser().resolve()
-        candidates.append((len(resolved_root.parts), prefix, resolved_root))
+        clean_prefix = prefix.strip().rstrip("/")
+        resolved_root = Path(root_dir.strip()).expanduser().resolve()
+        candidates.append((len(resolved_root.parts), clean_prefix, resolved_root))
     candidates.sort(key=lambda item: (item[0], 1 if not item[1] else 0), reverse=True)
 
     for _, prefix, resolved_root in candidates:
@@ -146,8 +147,7 @@ def map_repo_to_gembridge_path(
             rel = resolved_repo.relative_to(resolved_root).as_posix()
             if not prefix:
                 return (rel if rel != "." else "."), True
-            clean_prefix = prefix.rstrip("/")
-            return (f"{clean_prefix}/{rel}" if rel != "." else clean_prefix), True
+            return (f"{prefix}/{rel}" if rel != "." else prefix), True
 
     return str(resolved_repo), False
 
@@ -522,12 +522,16 @@ def fetch_gembridge_workspace_roots(
         with httpx.Client(timeout=timeout_s, transport=transport, trust_env=False) as client:
             resp = client.get(url)
         if 200 <= resp.status_code < 300:
-            roots = parse_gembridge_workspace_roots(resp.json())
+            try:
+                payload = resp.json()
+            except ValueError as exc:
+                return None, f"invalid JSON response ({url}): {exc}"
+            roots = parse_gembridge_workspace_roots(payload)
             if roots is not None:
                 return roots, f"HTTP {resp.status_code} ({url})"
             return None, f"no workspace_root in response ({url})"
         return None, f"HTTP {resp.status_code} ({url})"
-    except (httpx.HTTPError, OSError, ValueError) as exc:
+    except (httpx.HTTPError, OSError) as exc:
         return None, f"unreachable ({url}): {exc}"
 
 
@@ -578,7 +582,7 @@ def resolve_workspace_roots(
     )
     if live_roots is None:
         return dict(configured), [], False
-    if not configured:
+    if not normalize_workspace_roots(configured):
         return live_roots, [], True
     drift = detect_workspace_roots_drift(configured, live_roots)
     return live_roots, drift, True

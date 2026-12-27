@@ -50,6 +50,7 @@ from .task_queue import (
     enqueue_task,
     fail_task,
     get_task,
+    normalize_workspace_roots,
     read_task_report,
     reopen_task,
     resolve_workspace_roots,
@@ -183,6 +184,7 @@ class _TurnContext:
     no_nudge: bool
     repo_path: str | None
     workspace_roots: dict[str, str]
+    workspace_roots_from_live: bool
     dump_dom: Path | None
     on_start: Callable[[str | None, str, str, str | None, str | None], None] | None
     on_task: Callable[[str, int], None] | None
@@ -287,8 +289,11 @@ def _run_turn(
         if captured_task_id is not None and (not captured_task_id or captured_task_id[-1] != task.task_id):
             captured_task_id.append(task.task_id)
         if warn_workspace and repo_p is not None and not task.workspace_matched:
+            roots_src = (
+                "GemBridge workspace_roots" if ctx.workspace_roots_from_live else "configured mcp.workspace_roots"
+            )
             print(
-                f"warning: repo path {repo_p} is outside configured mcp.workspace_roots",
+                f"warning: repo path {repo_p} is outside {roots_src}",
                 file=sys.stderr,
             )
         prompt_to_send = build_inline_prompt(
@@ -579,6 +584,7 @@ def execute_ask(
     )
     use_mcp = cfg.mcp.enabled and not no_prefix
     effective_workspace_roots: dict[str, str] = dict(cfg.mcp.workspace_roots)
+    workspace_roots_from_live = False
     if use_mcp:
         hub_ok, hub_detail = check_gembridge_health(cfg.mcp.gembridge_health_url, transport=hub_transport)
         if not hub_ok:
@@ -595,7 +601,7 @@ def execute_ask(
                     "start GemBridge or pass --allow-dom-fallback",
                 )
         else:
-            effective_workspace_roots, drift, _from_live = resolve_workspace_roots(
+            effective_workspace_roots, drift, workspace_roots_from_live = resolve_workspace_roots(
                 cfg.mcp.workspace_roots,
                 health_url=cfg.mcp.gembridge_health_url,
                 transport=hub_transport,
@@ -604,6 +610,16 @@ def execute_ask(
                 print(
                     "warning: mcp.workspace_roots drifts from GemBridge "
                     f"({'; '.join(drift)}); using GemBridge live roots",
+                    file=sys.stderr,
+                )
+            elif (
+                not workspace_roots_from_live
+                and not normalize_workspace_roots(cfg.mcp.workspace_roots)
+                and prepared.repo_path is not None
+            ):
+                print(
+                    "warning: GemBridge live workspace_roots unavailable and mcp.workspace_roots is empty; "
+                    "using raw repo path",
                     file=sys.stderr,
                 )
 
@@ -751,6 +767,7 @@ def execute_ask(
                 no_nudge=no_nudge,
                 repo_path=prepared.repo_path,
                 workspace_roots=effective_workspace_roots,
+                workspace_roots_from_live=workspace_roots_from_live,
                 dump_dom=dump_dom,
                 on_start=on_start,
                 on_task=on_task,

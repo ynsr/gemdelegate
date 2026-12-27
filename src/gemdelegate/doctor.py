@@ -33,6 +33,7 @@ from .task_queue import (
     check_gembridge_health,
     detect_workspace_roots_drift,
     fetch_gembridge_workspace_roots,
+    normalize_workspace_roots,
 )
 from .timezone import resolve_expected_country, resolve_expected_timezone, verify_timezone
 
@@ -336,7 +337,7 @@ def _check_workspace_roots(
             f"live workspace roots unavailable ({detail})",
             hint="ensure GemBridge local overview endpoint is reachable or configure [mcp.workspace_roots] explicitly",
         )
-    if not configured:
+    if not normalize_workspace_roots(configured):
         roots_desc = ", ".join(f"{k or 'primary'}={v}" for k, v in sorted(live_roots.items()))
         return _make_check(
             "workspace_roots",

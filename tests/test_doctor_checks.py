@@ -299,6 +299,17 @@ def test_check_workspace_roots_states(tmp_path):
     assert chk_auto["ok"] is True
     assert "auto-discovered" in chk_auto["detail"]
 
+    # Whitespace-only config entries -> treated as empty (auto-discovered pass, no false drift)
+    chk_blank = _check_workspace_roots(
+        {"": "   ", "@dev": ""},
+        health_url="http://127.0.0.1:8787/health",
+        hub_ok=True,
+        transport=overview,
+    )
+    assert chk_blank["status"] == "pass"
+    assert chk_blank["ok"] is True
+    assert "auto-discovered" in chk_blank["detail"]
+
     # Matching explicit config -> pass
     chk_match = _check_workspace_roots(
         {"": str(home), "@win10": str(win10)},

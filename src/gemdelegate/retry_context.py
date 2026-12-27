@@ -35,8 +35,9 @@ _GMD_WARNING_RE = re.compile(
     r"RESPONSE_TIMEOUT\b|"
     r"TRANSIENT_UI_ERROR\b|"
     r"GemBridge MCP hub unavailable\b|"
-    r"repo path .+ is outside configured mcp\.workspace_roots\b|"
+    r"repo path .+ is outside (?:configured mcp\.|GemBridge )workspace_roots\b|"
     r"mcp\.workspace_roots drifts from GemBridge\b|"
+    r"GemBridge live workspace_roots unavailable\b|"
     r"--model .+ is ignored\b|"
     r"--thinking-level .+ is ignored\b"
     r")",
