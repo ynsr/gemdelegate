@@ -33,9 +33,11 @@
 
 ---
 
-## 2. Workspace Root Mapping (`~/projects` & `~/dev` as `@dev`)
+## 2. Workspace Root Mapping
 
-Configure `GemBridge` with `~/projects` as the primary workspace and `~/dev` as an extra mount named `@dev`, and match those roots in `gemdelegate`'s `config.toml` (`[mcp.workspace_roots]`):
+By default, `[mcp.workspace_roots]` is empty (`{}`), and `gemdelegate` auto-discovers `workspace_root` and `extra_roots` from GemBridge's local overview endpoint (`/_local/api/overview`, derived from `gembridge_health_url`).
+
+If you also configure `[mcp.workspace_roots]` explicitly in `config.toml` (for example, as an offline fallback), `gmd doctor` and `gmd ask` validate it against GemBridge's live mounts and warn on drift (using GemBridge's live roots when available):
 
 ```toml
 [mcp]
@@ -44,15 +46,16 @@ app_mention = "@Gembridge"
 gembridge_health_url = "http://127.0.0.1:8787/health"
 task_ttl_s = 7200
 
+# Optional explicit fallback (leave empty to auto-discover from GemBridge):
 [mcp.workspace_roots]
-"" = "~/projects"
-"@dev" = "~/dev"
+"" = "~"
+"@extra" = "/path/to/extra-mount"
 ```
 
-When you run `gmd ask --repo <path> "..."`, `map_repo_to_gembridge_path()` matches the deepest configured root first:
-- `~/projects/my-repo` -> `my-repo`
-- `~/dev/sandbox` -> `@dev/sandbox`
-- Paths outside configured roots fall back to the resolved path string.
+When you run `gmd ask --repo <path> "..."`, `map_repo_to_gembridge_path()` matches the deepest root first:
+- `~/projects/my-repo` (with primary root `~`) -> `projects/my-repo`
+- `/path/to/extra-mount/sandbox` (with extra mount `@extra`) -> `@extra/sandbox`
+- Paths outside known roots fall back to the resolved path string.
 
 ---
 

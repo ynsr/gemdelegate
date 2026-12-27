@@ -20,3 +20,4 @@
 - Replace the long appended workspace and reporting prompt with `@running-gembridge-tasks` and the task ID [24]
 - Clarify `--no-nudge` disables only the internal post-turn completion reminder, not `gmd nudge` worker notifications [28]
 - Ignore resolved, zero-button, or transient empty approval cards to prevent false-positive profile halts and log card diagnostics on halt [30]
+- Replace hardcoded `mcp.workspace_roots` default with live GemBridge `/_local/api/overview` auto-discovery and config drift detection in `execute_ask` and `gmd doctor` [31]

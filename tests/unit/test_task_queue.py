@@ -11,10 +11,15 @@ from gemdelegate.task_queue import (
     MAX_REPORT_SUMMARY_BYTES,
     build_inline_prompt,
     check_gembridge_health,
+    derive_gembridge_overview_url,
+    detect_workspace_roots_drift,
     enqueue_task,
+    fetch_gembridge_workspace_roots,
     map_repo_to_gembridge_path,
+    parse_gembridge_workspace_roots,
     read_task_report,
     report_task_done,
+    resolve_workspace_roots,
 )
 
 
@@ -226,3 +231,244 @@ def test_touch_task_activity_rejects_expired_task(monkeypatch, tmp_path) -> None
     after = get_task(rec.task_id)
     assert after is not None
     assert after.expires_at == 1015.0
+
+
+def test_derive_overview_url_and_parse_workspace_roots(tmp_path) -> None:
+    assert derive_gembridge_overview_url("http://127.0.0.1:8787/health") == "http://127.0.0.1:8787/_local/api/overview"
+    assert derive_gembridge_overview_url("http://127.0.0.1:9999/custom/health") == "http://127.0.0.1:9999/_local/api/overview"
+    assert derive_gembridge_overview_url("not-a-url") == "http://127.0.0.1:8787/_local/api/overview"
+
+    home = tmp_path / "home"
+    win10 = tmp_path / "win10"
+    docs = tmp_path / "docs"
+    parsed = parse_gembridge_workspace_roots(
+        {
+            "workspace_root": str(home),
+            "extra_roots": {"win10": str(win10), "@already": str(docs)},
+            "extra_mounts": [{"alias": "fallback_only", "path": str(tmp_path / "fb"), "mode": "ro"}],
+        }
+    )
+    assert parsed == {
+        "": str(home),
+        "@win10": str(win10),
+        "@already": str(docs),
+        "@fallback_only": str(tmp_path / "fb"),
+    }
+    assert parse_gembridge_workspace_roots({"status": "ok"}) is None
+    assert parse_gembridge_workspace_roots({"workspace_root": "   "}) is None
+    assert parse_gembridge_workspace_roots(["not", "a", "dict"]) is None
+
+
+def test_fetch_and_resolve_workspace_roots_and_drift_detection(tmp_path) -> None:
+    home = tmp_path / "home"
+    dev_repo = home / "dev" / "agents" / "hermes"
+    proj_repo = home / "projects" / "personal" / "gemdelegate"
+    win10 = tmp_path / "win10"
+    win_repo = win10 / "repo"
+    for p in (dev_repo, proj_repo, win_repo):
+        p.mkdir(parents=True)
+
+    overview_payload = {
+        "ok": True,
+        "workspace_root": str(home),
+        "extra_roots": {"win10": str(win10)},
+    }
+    live_transport = httpx.MockTransport(lambda _req: httpx.Response(200, json=overview_payload))
+
+    roots, detail = fetch_gembridge_workspace_roots("http://127.0.0.1:8787/health", transport=live_transport)
+    assert roots == {"": str(home), "@win10": str(win10)}
+    assert "200" in detail
+
+    # Mapping against non-default live roots preserves dev/ and projects/ prefixes and maps @win10
+    assert map_repo_to_gembridge_path(dev_repo, roots) == ("dev/agents/hermes", True)
+    assert map_repo_to_gembridge_path(proj_repo, roots) == ("projects/personal/gemdelegate", True)
+    assert map_repo_to_gembridge_path(win_repo, roots) == ("@win10/repo", True)
+
+    # Equal-depth tie-break prefers primary ("") over @alias, and ignores whitespace-only root_dir
+    tied_roots = {"@dup": str(home), "": str(home), "@blank": "   "}
+    assert map_repo_to_gembridge_path(dev_repo, tied_roots) == ("dev/agents/hermes", True)
+
+    # Empty or blank-only configured roots auto-discover live roots with zero drift
+    eff_auto, drift_auto, from_live = resolve_workspace_roots(
+        {},
+        health_url="http://127.0.0.1:8787/health",
+        transport=live_transport,
+    )
+    assert from_live is True
+    assert drift_auto == []
+    assert eff_auto == {"": str(home), "@win10": str(win10)}
+
+    eff_blank, drift_blank, from_live_blank = resolve_workspace_roots(
+        {"": "   ", "@dev": ""},
+        health_url="http://127.0.0.1:8787/health",
+        transport=live_transport,
+    )
+    assert from_live_blank is True
+    assert drift_blank == []
+    assert eff_blank == {"": str(home), "@win10": str(win10)}
+
+    # Matching configured roots produce zero drift
+    assert detect_workspace_roots_drift({"": str(home), "@win10": str(win10)}, roots) == []
+
+    # Stale hardcoded config drifts vs GemBridge live mounts; resolve_workspace_roots prefers live roots
+    stale_cfg = {"": str(home / "projects"), "@dev": str(home / "dev")}
+    eff_drift, drift_msgs, from_live_drift = resolve_workspace_roots(
+        stale_cfg,
+        health_url="http://127.0.0.1:8787/health",
+        transport=live_transport,
+    )
+    assert from_live_drift is True
+    assert eff_drift == {"": str(home), "@win10": str(win10)}
+    assert any('primary ("")' in m and "!=" in m for m in drift_msgs)
+    assert any("@dev" in m and "not mounted in GemBridge" in m for m in drift_msgs)
+    assert any("@win10" in m and "missing from config" in m for m in drift_msgs)
+
+    # Unreachable or non-overview response gracefully falls back to configured roots
+    health_only = httpx.MockTransport(lambda _req: httpx.Response(200, json={"status": "ok"}))
+    eff_fb, drift_fb, from_live_fb = resolve_workspace_roots(
+        stale_cfg,
+        health_url="http://127.0.0.1:8787/health",
+        transport=health_only,
+    )
+    assert from_live_fb is False
+    assert drift_fb == []
+    assert eff_fb == stale_cfg
+
+    def _boom(_req: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("refused")
+
+    roots_err, err_detail = fetch_gembridge_workspace_roots(
+        "http://127.0.0.1:8787/health",
+        transport=httpx.MockTransport(_boom),
+    )
+    assert roots_err is None
+    assert "unreachable" in err_detail
+
+    # Non-2xx and invalid JSON responses report distinct diagnostics (not unreachable)
+    roots_500, detail_500 = fetch_gembridge_workspace_roots(
+        "http://127.0.0.1:8787/health",
+        transport=httpx.MockTransport(lambda _req: httpx.Response(500, text="internal error")),
+    )
+    assert roots_500 is None
+    assert "HTTP 500" in detail_500
+
+    roots_bad_json, detail_bad_json = fetch_gembridge_workspace_roots(
+        "http://127.0.0.1:8787/health",
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200, text="<html>not json</html>")),
+    )
+    assert roots_bad_json is None
+    assert "invalid JSON response" in detail_bad_json
+    assert "unreachable" not in detail_bad_json
+
+
+def test_runner_auto_discovers_and_warns_on_workspace_roots_drift(tmp_path, monkeypatch, capsys) -> None:
+    from gemdelegate.backend import AskResponse
+    from gemdelegate.config import Config, ProfileConfig
+    from gemdelegate.runner import execute_ask
+    from gemdelegate.task_queue import list_tasks, report_task_done
+
+    monkeypatch.setenv("GEMDELEGATE_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setenv("GEMDELEGATE_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setattr("gemdelegate.runner.verify_proxy_running", lambda *a, **kw: None)
+    monkeypatch.setattr("gemdelegate.runner.enforce_pacing", lambda *a, **kw: None)
+
+    home = tmp_path / "home"
+    repo = home / "dev" / "agents" / "hermes"
+    repo.mkdir(parents=True)
+
+    seen_prompts: list[str] = []
+
+    class _StubBackend:
+        async def ask(self, prompt: str, **kwargs) -> AskResponse:
+            seen_prompts.append(prompt)
+            pending = [t for t in list_tasks(limit=10) if t.status == "pending"]
+            assert pending
+            report_task_done(pending[0].task_id, outcome="completed", summary="done")
+            return AskResponse(response="done", model="Pro", chat_url="https://gemini.google.com/app/test1")
+
+        async def probe_auth(self, **kwargs) -> bool:
+            return True
+
+        async def headed_login(self, **kwargs) -> None:
+            return None
+
+        def close_profile_browser(self, profile_dir) -> bool:
+            return False
+
+        def shutdown_if_idle(self, profile_dir, max_concurrency: int) -> bool:
+            return False
+
+    def _hub_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/health":
+            return httpx.Response(200, json={"ok": True})
+        if req.url.path == "/_local/api/overview":
+            return httpx.Response(200, json={"ok": True, "workspace_root": str(home), "extra_roots": {}})
+        return httpx.Response(404)
+
+    geo = httpx.MockTransport(
+        lambda _req: httpx.Response(200, json={"timezone": "America/New_York", "countryCode": "US"})
+    )
+    hub = httpx.MockTransport(_hub_handler)
+
+    # Case 1: default empty workspace_roots auto-discovers live root without warning
+    cfg = Config(default_profile="work", profiles={"work": ProfileConfig(type="paid", default_model="Pro")})
+    assert cfg.mcp.workspace_roots == {}
+    execute_ask(
+        cfg,
+        prompt_arg="Check status",
+        repo_path=repo,
+        backend=_StubBackend(),
+        geoip_transport=geo,
+        hub_transport=hub,
+    )
+    err1 = capsys.readouterr().err
+    assert "drifts from GemBridge" not in err1
+    assert "Workspace: dev/agents/hermes" in seen_prompts[-1]
+
+    # Case 2: stale configured roots emit drift warning and use live GemBridge roots instead of @dev
+    cfg.mcp.workspace_roots = {"": str(home / "projects"), "@dev": str(home / "dev")}
+    execute_ask(
+        cfg,
+        prompt_arg="Check status again",
+        repo_path=repo,
+        backend=_StubBackend(),
+        geoip_transport=geo,
+        hub_transport=hub,
+    )
+    err2 = capsys.readouterr().err
+    assert "warning: mcp.workspace_roots drifts from GemBridge" in err2
+    assert "@dev" in err2
+    assert "Workspace: dev/agents/hermes" in seen_prompts[-1]
+    assert "Workspace: @dev/" not in seen_prompts[-1]
+
+    # Case 3: repo outside live GemBridge roots emits accurate GemBridge warning
+    outside_repo = tmp_path / "outside"
+    outside_repo.mkdir()
+    cfg.mcp.workspace_roots = {}
+    execute_ask(
+        cfg,
+        prompt_arg="Check outside repo",
+        repo_path=outside_repo,
+        backend=_StubBackend(),
+        geoip_transport=geo,
+        hub_transport=hub,
+    )
+    err3 = capsys.readouterr().err
+    assert "outside GemBridge workspace_roots" in err3
+
+    # Case 4: overview unavailable with empty config warns about missing live roots
+    def _no_overview(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/health":
+            return httpx.Response(200, json={"ok": True})
+        return httpx.Response(404)
+
+    execute_ask(
+        cfg,
+        prompt_arg="Check without overview",
+        repo_path=repo,
+        backend=_StubBackend(),
+        geoip_transport=geo,
+        hub_transport=httpx.MockTransport(_no_overview),
+    )
+    err4 = capsys.readouterr().err
+    assert "GemBridge live workspace_roots unavailable" in err4

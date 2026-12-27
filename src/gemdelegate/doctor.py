@@ -29,7 +29,12 @@ from .errors import GemdelegateError
 from .locking import active_slot_count, is_pid_alive, read_browser_metadata, touch_browser_last_used
 from .proxy import redact_proxy_url, resolve_proxy_url, verify_proxy_running
 from .setup_mcp import default_antigravity_mcp_config
-from .task_queue import check_gembridge_health
+from .task_queue import (
+    check_gembridge_health,
+    detect_workspace_roots_drift,
+    fetch_gembridge_workspace_roots,
+    normalize_workspace_roots,
+)
 from .timezone import resolve_expected_country, resolve_expected_timezone, verify_timezone
 
 CheckStatus = Literal["pass", "warn", "fail", "skip"]
@@ -311,6 +316,49 @@ def _pick_profile(cfg: Config) -> tuple[str, ProfileConfig] | None:
     return None
 
 
+def _check_workspace_roots(
+    configured: dict[str, str],
+    *,
+    health_url: str,
+    hub_ok: bool,
+    transport: httpx.BaseTransport | None = None,
+) -> dict[str, Any]:
+    if not hub_ok:
+        return _make_check(
+            "workspace_roots",
+            "skip",
+            "GemBridge hub unreachable; cannot verify workspace roots",
+        )
+    live_roots, detail = fetch_gembridge_workspace_roots(health_url, transport=transport)
+    if live_roots is None:
+        return _make_check(
+            "workspace_roots",
+            "skip",
+            f"live workspace roots unavailable ({detail})",
+            hint="ensure GemBridge local overview endpoint is reachable or configure [mcp.workspace_roots] explicitly",
+        )
+    if not normalize_workspace_roots(configured):
+        roots_desc = ", ".join(f"{k or 'primary'}={v}" for k, v in sorted(live_roots.items()))
+        return _make_check(
+            "workspace_roots",
+            "pass",
+            f"auto-discovered from GemBridge ({roots_desc})",
+        )
+    drift = detect_workspace_roots_drift(configured, live_roots)
+    if drift:
+        return _make_check(
+            "workspace_roots",
+            "warn",
+            f"drift vs GemBridge: {'; '.join(drift)}",
+            hint="update [mcp.workspace_roots] in config.toml to match GemBridge or clear it to auto-discover",
+        )
+    return _make_check(
+        "workspace_roots",
+        "pass",
+        "matches GemBridge workspace_root and extra_roots",
+    )
+
+
 def run_doctor(
     cfg: Config,
     *,
@@ -434,6 +482,14 @@ def run_doctor(
                 "pass" if hub_ok else "fail",
                 hub_detail,
                 hint="" if hub_ok else "start GemBridge or disable [mcp] in config.toml",
+            )
+        )
+        checks.append(
+            _check_workspace_roots(
+                cfg.mcp.workspace_roots,
+                health_url=cfg.mcp.gembridge_health_url,
+                hub_ok=hub_ok,
+                transport=hub_transport,
             )
         )
         checks.append(_check_mcp_registration(mcp_config_path))

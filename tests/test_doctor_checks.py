@@ -16,6 +16,7 @@ from gemdelegate.doctor import (
     _check_gemini_language,
     _check_mcp_registration,
     _check_tunnel_funnel,
+    _check_workspace_roots,
     run_doctor,
 )
 
@@ -265,3 +266,68 @@ def test_cli_doctor_exits_1_on_fail(monkeypatch):
     assert res.exit_code == 1
     assert "FAIL" in res.stdout
     assert "start proxy" in res.stdout
+
+
+def test_check_workspace_roots_states(tmp_path):
+    home = tmp_path / "home"
+    win10 = tmp_path / "win10"
+    home.mkdir()
+    win10.mkdir()
+    overview = httpx.MockTransport(
+        lambda _req: httpx.Response(
+            200,
+            json={"ok": True, "workspace_root": str(home), "extra_roots": {"win10": str(win10)}},
+        )
+    )
+
+    # Hub unreachable -> skip
+    chk_down = _check_workspace_roots({}, health_url="http://127.0.0.1:8787/health", hub_ok=False)
+    assert chk_down["name"] == "workspace_roots"
+    assert chk_down["status"] == "skip"
+    assert chk_down["ok"] is True
+
+    # Overview unavailable -> skip with hint
+    no_ov = httpx.MockTransport(lambda _req: httpx.Response(200, json={"status": "ok"}))
+    chk_no_ov = _check_workspace_roots({}, health_url="http://127.0.0.1:8787/health", hub_ok=True, transport=no_ov)
+    assert chk_no_ov["status"] == "skip"
+    assert chk_no_ov["ok"] is True
+    assert chk_no_ov["hint"]
+
+    # Empty config -> auto-discovered pass
+    chk_auto = _check_workspace_roots({}, health_url="http://127.0.0.1:8787/health", hub_ok=True, transport=overview)
+    assert chk_auto["status"] == "pass"
+    assert chk_auto["ok"] is True
+    assert "auto-discovered" in chk_auto["detail"]
+
+    # Whitespace-only config entries -> treated as empty (auto-discovered pass, no false drift)
+    chk_blank = _check_workspace_roots(
+        {"": "   ", "@dev": ""},
+        health_url="http://127.0.0.1:8787/health",
+        hub_ok=True,
+        transport=overview,
+    )
+    assert chk_blank["status"] == "pass"
+    assert chk_blank["ok"] is True
+    assert "auto-discovered" in chk_blank["detail"]
+
+    # Matching explicit config -> pass
+    chk_match = _check_workspace_roots(
+        {"": str(home), "@win10": str(win10)},
+        health_url="http://127.0.0.1:8787/health",
+        hub_ok=True,
+        transport=overview,
+    )
+    assert chk_match["status"] == "pass"
+    assert chk_match["ok"] is True
+
+    # Drifting explicit config -> warn with ok=True and hint
+    chk_drift = _check_workspace_roots(
+        {"": str(home / "projects"), "@dev": str(home / "dev")},
+        health_url="http://127.0.0.1:8787/health",
+        hub_ok=True,
+        transport=overview,
+    )
+    assert chk_drift["status"] == "warn"
+    assert chk_drift["ok"] is True
+    assert "@dev" in chk_drift["detail"]
+    assert chk_drift["hint"]

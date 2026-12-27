@@ -45,6 +45,13 @@ class TestSanitizeContinuePrompt:
             "[12345:12345:1220/131949.123456:ERROR:bus.cc(407)] Failed to connect to the bus",
             "Opening in existing browser session.",
             "warning: RESPONSE_TIMEOUT; retrying with --continue on https://gemini.google.com/app/abc",
+            (
+                'warning: mcp.workspace_roots drifts from GemBridge '
+                '(primary (""): configured=/a != GemBridge=/b); using GemBridge live roots'
+            ),
+            "warning: GemBridge live workspace_roots unavailable and mcp.workspace_roots is empty; using raw repo path",
+            "warning: repo path /tmp/other is outside GemBridge workspace_roots",
+            "warning: repo path /tmp/other is outside configured mcp.workspace_roots",
             "[profile=work model=Pro elapsed=1234ms]",
         ],
     )
