@@ -7,7 +7,12 @@ import contextlib
 import hashlib
 import re
 from html.parser import HTMLParser
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+from .action_events import ActionStatus, ActionType, ScrapedAction
+
+if TYPE_CHECKING:
+    from .selectors import SelectorSet
 
 _IGNORED_TAGS = frozenset({"button", "svg", "mat-icon", "script", "style"})
 _LANG_RE = re.compile(r"\b(?:language|lang)-([A-Za-z0-9_+-]+)\b")
@@ -695,3 +700,672 @@ async def ensure_task_mode(
         click_timeout_ms=click_timeout_ms,
         toggle_timeout_ms=toggle_timeout_ms,
     )
+
+
+_ACTION_TITLE_MAX_CHARS = 200
+_ACTION_SUBTITLE_MAX_CHARS = 300
+_ACTION_DETAIL_MAX_CHARS = 2000
+
+_HIDDEN_STYLE_RE = re.compile(r"display\s*:\s*none|visibility\s*:\s*hidden", re.IGNORECASE)
+_SKILL_HINT_RE = re.compile(
+    r"\b(?:using\s+skill|loaded\s+skill|skill\s*:|lookup_skills|get_skill_resources|skill\s+usage)\b",
+    re.IGNORECASE,
+)
+_MEMORY_HINT_RE = re.compile(
+    r"\b(?:memory|remembered|recalled|saved\s+to\s+memory|memory_view|memory_save|memory_search|memory_manage)\b",
+    re.IGNORECASE,
+)
+_TOOL_HINT_RE = re.compile(
+    r"\b(?:calling\s+tool|running\s+tool|used\s+tool|tool\s+call|tool\s+execution|mcp|gembridge|"
+    r"files_read|files_patch|files_search|files_write|shell_exec|exec_tool|"
+    r"code\s+execution|web\s+search|searching\s+the\s+web|browsing)\b",
+    re.IGNORECASE,
+)
+_THINKING_HINT_RE = re.compile(
+    r"\b(?:thinking|thought\s+for|reasoning|analyzing|planning|evaluating)\b",
+    re.IGNORECASE,
+)
+_ERROR_HINT_RE = re.compile(
+    r"\b(?:failed|error\s*:|timed\s+out|timeout|denied|rejected|exception)\b",
+    re.IGNORECASE,
+)
+_RUNNING_TEXT_RE = re.compile(
+    r"^(?:calling|running|thinking|loading|searching|reading|checking|analyzing|executing|fetching)\b",
+    re.IGNORECASE,
+)
+_DONE_TEXT_RE = re.compile(
+    r"\b(?:done|completed|finished|thought\s+for\s+\d|loaded|called|executed|found)\b",
+    re.IGNORECASE,
+)
+
+_SPINNER_TAGS = frozenset({"mat-spinner", "mat-progress-spinner", "mat-progress-bar"})
+_ICON_TAGS = frozenset({"mat-icon", "svg"})
+_SKIP_TEXT_TAGS = frozenset({"script", "style", "button"})
+_VOID_HTML_TAGS = frozenset(
+    {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
+)
+_TITLE_CLASS_TOKENS = frozenset({"title", "action-title", "step-title", "tool-name", "header-title", "label"})
+_SUBTITLE_CLASS_TOKENS = frozenset({"subtitle", "action-subtitle", "step-subtitle", "meta", "description"})
+_DETAIL_CLASS_TOKENS = frozenset({"detail", "action-detail", "step-detail", "tool-output", "expanded-content"})
+_SPINNER_CLASS_TOKENS = frozenset({"spinner", "loading", "in-progress", "pulsing", "running"})
+_ERROR_ICONS = frozenset({"error", "error_outline", "cancel", "warning", "report", "close"})
+_RUNNING_ICONS = frozenset({"sync", "autorenew", "hourglass_empty", "hourglass_top", "pending", "progress_activity"})
+_DONE_ICONS = frozenset({"check", "check_circle", "check_circle_outline", "done", "task_alt"})
+_TOOL_ICONS = frozenset({"build", "terminal", "handyman", "construction", "code", "search", "travel_explore", "api"})
+_SKILL_ICONS = frozenset({"extension", "auto_awesome", "workspace_premium"})
+_MEMORY_ICONS = frozenset({"memory", "bookmark", "neurology", "history"})
+_THINKING_ICONS = frozenset({"psychology", "lightbulb", "spark", "tips_and_updates"})
+_ACTION_ATTR_KEYS = (
+    "id",
+    "data-action-id",
+    "data-step-id",
+    "data-id",
+    "data-test-id",
+    "data-status",
+    "data-state",
+    "data-loading",
+    "aria-busy",
+    "aria-label",
+    "aria-expanded",
+    "class",
+)
+
+
+def _truncate_clean(text: str, max_chars: int) -> str:
+    cleaned = _WS_RE.sub(" ", text).strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+    return cleaned[: max(0, max_chars - 3)].rstrip() + "..."
+
+
+def classify_action_type(
+    title: str,
+    *,
+    subtitle: str = "",
+    tag: str = "",
+    attrs: dict[str, str] | None = None,
+    icons: tuple[str, ...] = (),
+) -> ActionType:
+    """Classify a scraped DOM action into a normalized ActionType using text, tag, attrs, and icons."""
+    combined = f"{title} {subtitle}".strip()
+    attr_map = attrs or {}
+    test_id = attr_map.get("data-test-id", "").lower()
+    cls = attr_map.get("class", "").lower()
+    tag_l = tag.lower()
+    icon_set = {ic.strip().lower() for ic in icons if ic.strip()}
+
+    if "skill" in test_id or "skill" in cls or _SKILL_HINT_RE.search(combined):
+        return "skill"
+    if "memory" in test_id or "memory" in cls or _MEMORY_HINT_RE.search(combined):
+        return "memory"
+    if (
+        tag_l in {"tool-call-item", "mcp-tool-call-status"}
+        or "tool" in test_id
+        or "mcp" in test_id
+        or "tool-call" in cls
+        or bool(icon_set & _TOOL_ICONS)
+        or _TOOL_HINT_RE.search(combined)
+    ):
+        return "tool_call"
+    if (
+        tag_l in {"model-thoughts", "thought-step", "thoughts-container"}
+        or "thought" in test_id
+        or "thinking" in test_id
+        or "thought" in cls
+        or "thinking" in cls
+        or bool(icon_set & _THINKING_ICONS)
+        or _THINKING_HINT_RE.search(combined)
+    ):
+        return "thinking"
+    if bool(icon_set & _SKILL_ICONS):
+        return "skill"
+    if bool(icon_set & _MEMORY_ICONS):
+        return "memory"
+    return "status"
+
+
+def infer_action_status(
+    title: str,
+    *,
+    subtitle: str = "",
+    attrs: dict[str, str] | None = None,
+    icons: tuple[str, ...] = (),
+    has_spinner: bool = False,
+    default_status: ActionStatus = "done",
+) -> ActionStatus:
+    """Infer running/done/error status from element attributes, classes, icons, and text."""
+    attr_map = attrs or {}
+    data_status = (attr_map.get("data-status") or attr_map.get("data-state") or "").strip().lower()
+    aria_busy = attr_map.get("aria-busy", "").strip().lower()
+    data_loading = attr_map.get("data-loading", "").strip().lower()
+    cls_tokens = {t.strip().lower() for t in attr_map.get("class", "").split() if t.strip()}
+    icon_set = {ic.strip().lower() for ic in icons if ic.strip()}
+    combined = f"{title} {subtitle}".strip()
+
+    if (
+        data_status in {"error", "failed", "failure"}
+        or bool(cls_tokens & {"error", "failed", "is-error", "status-error"})
+        or bool(icon_set & _ERROR_ICONS)
+        or _ERROR_HINT_RE.search(combined) is not None
+    ):
+        return "error"
+
+    if (
+        aria_busy == "true"
+        or data_loading == "true"
+        or data_status in {"running", "pending", "loading", "in_progress", "in-progress", "active"}
+        or has_spinner
+        or bool(cls_tokens & _SPINNER_CLASS_TOKENS)
+        or bool(icon_set & _RUNNING_ICONS)
+    ):
+        return "running"
+
+    if (
+        aria_busy == "false"
+        or data_status in {"done", "complete", "completed", "success", "finished"}
+        or bool(cls_tokens & {"done", "complete", "completed", "success", "finished"})
+        or bool(icon_set & _DONE_ICONS)
+    ):
+        return "done"
+
+    stripped_title = title.strip()
+    if stripped_title.endswith(("...", "…")):
+        return "running"
+    if _DONE_TEXT_RE.search(combined) is not None:
+        return "done"
+    if _RUNNING_TEXT_RE.search(stripped_title) is not None:
+        return "running"
+    return default_status
+
+
+class _ActionItemHtmlParser(HTMLParser):
+    """Read-only HTML parser extracting title, subtitle, expanded detail, icons, and spinner hints."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.icons: list[str] = []
+        self.has_spinner = False
+        self.title_parts: list[str] = []
+        self.subtitle_parts: list[str] = []
+        self.detail_parts: list[str] = []
+        self._visible_chunks: list[str] = []
+        self._stack: list[tuple[str, str]] = []  # (tag, role)
+        self._hidden_depth = 0
+        self._icon_depth = 0
+        self._icon_buf: list[str] = []
+        self._title_depth = 0
+        self._subtitle_depth = 0
+        self._detail_depth = 0
+
+    def _is_visually_hidden_attrs(self, tag: str, attr_map: dict[str, str]) -> bool:
+        if "hidden" in attr_map:
+            return True
+        if _HIDDEN_STYLE_RE.search(attr_map.get("style", "")):
+            return True
+        if tag == "details" and "open" not in attr_map:
+            return True
+        cls_tokens = {t.strip().lower() for t in attr_map.get("class", "").split() if t.strip()}
+        return bool(cls_tokens & {"hidden", "collapsed", "sr-only", "cdk-visually-hidden"})
+
+    def _is_aria_hidden(self, attr_map: dict[str, str]) -> bool:
+        return attr_map.get("aria-hidden", "").strip().lower() == "true"
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag = tag.lower()
+        is_void = tag in _VOID_HTML_TAGS
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        cls_tokens = {t.strip().lower() for t in attr_map.get("class", "").split() if t.strip()}
+        test_id = attr_map.get("data-test-id", "").lower()
+
+        if self._hidden_depth > 0:
+            if not is_void:
+                self._hidden_depth += 1
+                self._stack.append((tag, "hidden"))
+            return
+
+        if tag in _SKIP_TEXT_TAGS or self._is_visually_hidden_attrs(tag, attr_map):
+            if not is_void:
+                self._hidden_depth = 1
+                self._stack.append((tag, "hidden"))
+            return
+
+        if (
+            tag in _SPINNER_TAGS
+            or attr_map.get("role", "").lower() == "progressbar"
+            or bool(cls_tokens & _SPINNER_CLASS_TOKENS)
+            or attr_map.get("aria-busy", "").lower() == "true"
+        ):
+            self.has_spinner = True
+
+        # Extract icon hints before aria-hidden filtering because Angular Material
+        # automatically sets aria-hidden="true" on <mat-icon> elements.
+        if tag in _ICON_TAGS:
+            for k in ("data-icon", "aria-label"):
+                if attr_map.get(k, "").strip():
+                    self.icons.append(attr_map[k].strip())
+            if not is_void:
+                self._icon_depth += 1
+                if self._icon_depth == 1:
+                    self._icon_buf = []
+                self._stack.append((tag, "icon"))
+            return
+
+        if self._is_aria_hidden(attr_map):
+            if not is_void:
+                self._hidden_depth = 1
+                self._stack.append((tag, "hidden"))
+            return
+
+        if self._icon_depth > 0:
+            if not is_void:
+                self._icon_depth += 1
+                self._stack.append((tag, "icon"))
+            return
+
+        if is_void:
+            if tag == "br" and self._visible_chunks:
+                self._visible_chunks.append("\n")
+            return
+
+        role = "text"
+        if (
+            tag in {"h3", "h4", "strong", "summary"}
+            or "title" in test_id
+            or bool(cls_tokens & _TITLE_CLASS_TOKENS)
+        ):
+            self._title_depth += 1
+            role = "title"
+        elif "subtitle" in test_id or bool(cls_tokens & _SUBTITLE_CLASS_TOKENS):
+            self._subtitle_depth += 1
+            role = "subtitle"
+        elif (
+            tag == "pre"
+            or (tag == "details" and "open" in attr_map)
+            or "detail" in test_id
+            or "output" in test_id
+            or bool(cls_tokens & _DETAIL_CLASS_TOKENS)
+            or attr_map.get("aria-expanded", "").lower() == "true"
+        ):
+            self._detail_depth += 1
+            role = "detail"
+
+        if tag in {"div", "p", "li", "h3", "h4", "pre"} and self._visible_chunks:
+            self._visible_chunks.append("\n")
+        self._stack.append((tag, role))
+
+    def handle_endtag(self, tag: str) -> None:
+        tag = tag.lower()
+        for idx in range(len(self._stack) - 1, -1, -1):
+            if self._stack[idx][0] == tag:
+                popped = self._stack[idx:]
+                del self._stack[idx:]
+                for _, role in reversed(popped):
+                    if role == "hidden":
+                        self._hidden_depth = max(0, self._hidden_depth - 1)
+                    elif role == "icon":
+                        self._icon_depth = max(0, self._icon_depth - 1)
+                        if self._icon_depth == 0:
+                            ic = _WS_RE.sub(" ", "".join(self._icon_buf)).strip()
+                            if ic:
+                                self.icons.append(ic)
+                            self._icon_buf = []
+                    elif role == "title":
+                        self._title_depth = max(0, self._title_depth - 1)
+                    elif role == "subtitle":
+                        self._subtitle_depth = max(0, self._subtitle_depth - 1)
+                    elif role == "detail":
+                        self._detail_depth = max(0, self._detail_depth - 1)
+                break
+
+    def handle_data(self, data: str) -> None:
+        if self._hidden_depth > 0:
+            return
+        if self._icon_depth > 0:
+            self._icon_buf.append(data)
+            return
+        if self._title_depth > 0:
+            self.title_parts.append(data)
+        elif self._subtitle_depth > 0:
+            self.subtitle_parts.append(data)
+        elif self._detail_depth > 0:
+            self.detail_parts.append(data)
+        self._visible_chunks.append(data)
+
+    def visible_lines(self) -> list[str]:
+        raw = "".join(self._visible_chunks)
+        lines: list[str] = []
+        for line in raw.splitlines():
+            cleaned = _WS_RE.sub(" ", line).strip()
+            if cleaned:
+                lines.append(cleaned)
+        return lines
+
+
+def parse_action_item_html(
+    html: str,
+    *,
+    tag: str = "",
+    attrs: dict[str, str] | None = None,
+    index: int = 0,
+    default_status: ActionStatus = "done",
+    transient: bool = False,
+) -> ScrapedAction | None:
+    """Parse one action element's inner HTML into a normalized ScrapedAction without DOM mutation."""
+    parser = _ActionItemHtmlParser()
+    parser.feed(html or "")
+    parser.close()
+
+    title = _truncate_clean(" ".join(parser.title_parts), _ACTION_TITLE_MAX_CHARS)
+    subtitle = _truncate_clean(" ".join(parser.subtitle_parts), _ACTION_SUBTITLE_MAX_CHARS)
+    detail = _truncate_clean(" ".join(parser.detail_parts), _ACTION_DETAIL_MAX_CHARS)
+
+    lines = parser.visible_lines()
+    if not title and lines:
+        title = _truncate_clean(lines[0], _ACTION_TITLE_MAX_CHARS)
+        if not subtitle and len(lines) > 1:
+            candidate = _truncate_clean(lines[1], _ACTION_SUBTITLE_MAX_CHARS)
+            if candidate and candidate != detail:
+                subtitle = candidate
+    if not title:
+        return None
+
+    attr_map = attrs or {}
+    icons = tuple(parser.icons)
+    action_type = classify_action_type(title, subtitle=subtitle, tag=tag, attrs=attr_map, icons=icons)
+    status = infer_action_status(
+        title,
+        subtitle=subtitle,
+        attrs=attr_map,
+        icons=icons,
+        has_spinner=parser.has_spinner,
+        default_status=default_status,
+    )
+    stable_id = (
+        attr_map.get("data-action-id")
+        or attr_map.get("data-step-id")
+        or attr_map.get("data-id")
+        or attr_map.get("id")
+        or f"action-{index}"
+    ).strip()
+    return ScrapedAction(
+        id=stable_id,
+        type=action_type,
+        title=title,
+        subtitle=subtitle,
+        status=status,
+        detail=detail,
+        transient=transient,
+    )
+
+
+async def _read_element_attrs(el: Any) -> dict[str, str]:
+    attrs: dict[str, str] = {}
+    if not hasattr(el, "get_attribute"):
+        return attrs
+    for key in _ACTION_ATTR_KEYS:
+        val = await _get_attr_fast(el, key, timeout_ms=150)
+        if val is not None:
+            attrs[key] = val
+    return attrs
+
+
+async def _extract_action_from_locator(
+    el: Any,
+    *,
+    tag_hint: str = "",
+    index: int = 0,
+    default_status: ActionStatus = "done",
+    transient: bool = False,
+) -> ScrapedAction | None:
+    if hasattr(el, "is_visible"):
+        try:
+            if not await el.is_visible():
+                return None
+        except Exception:
+            return None
+    attrs = await _read_element_attrs(el)
+    raw_html = ""
+    if hasattr(el, "inner_html"):
+        with contextlib.suppress(Exception):
+            h = await el.inner_html()
+            if isinstance(h, str):
+                raw_html = h
+    if not raw_html and hasattr(el, "inner_text"):
+        with contextlib.suppress(Exception):
+            t = await el.inner_text()
+            if isinstance(t, str):
+                raw_html = t
+    if not raw_html.strip():
+        return None
+    return parse_action_item_html(
+        raw_html,
+        tag=tag_hint,
+        attrs=attrs,
+        index=index,
+        default_status=default_status,
+        transient=transient,
+    )
+
+
+def _selector_tag_hint(selector: str) -> str:
+    token = selector.strip().split()[-1] if selector.strip() else ""
+    if token.startswith(("[", ".", "#", "text=")):
+        return ""
+    return re.split(r"[\[.#: ]", token, maxsplit=1)[0].lower()
+
+
+async def _locate_items_in_scope(page: Any, scope: Any, scope_sel: str | None, item_sel: str) -> Any | None:
+    if scope is not page and hasattr(scope, "locator"):
+        return scope.locator(item_sel)
+    if scope_sel and not item_sel.startswith("text="):
+        parts = [p.strip() for p in item_sel.split(",") if p.strip()]
+        if len(parts) > 1:
+            return page.locator(", ".join(f"{scope_sel} {p}" for p in parts))
+        return page.locator(f"{scope_sel} {item_sel}")
+    return page.locator(item_sel)
+
+
+async def _scrape_item_selectors_in_scope(
+    page: Any,
+    scope: Any,
+    scope_sel: str | None,
+    item_selectors: tuple[str, ...],
+    *,
+    add_fn: Any,
+    next_index: Any,
+) -> bool:
+    """Query CSS item selectors together in DOM order, falling back to per-selector iteration."""
+    found = False
+    css_sels = [s.strip() for s in item_selectors if s.strip() and not s.strip().startswith("text=")]
+    text_sels = [s.strip() for s in item_selectors if s.strip().startswith("text=")]
+
+    if css_sels:
+        combined_css = ", ".join(css_sels)
+        combined_ok = False
+        with contextlib.suppress(Exception):
+            items_loc = await _locate_items_in_scope(page, scope, scope_sel, combined_css)
+            if items_loc is not None:
+                item_cnt = await items_loc.count()
+                combined_ok = True
+                if item_cnt > 0:
+                    found = True
+                    for idx in range(item_cnt):
+                        scraped = await _extract_action_from_locator(
+                            items_loc.nth(idx),
+                            tag_hint="",
+                            index=next_index(),
+                            default_status="done",
+                        )
+                        add_fn(scraped)
+        if not combined_ok:
+            for item_sel in css_sels:
+                with contextlib.suppress(Exception):
+                    items_loc = await _locate_items_in_scope(page, scope, scope_sel, item_sel)
+                    if items_loc is None:
+                        continue
+                    item_cnt = await items_loc.count()
+                    if item_cnt <= 0:
+                        continue
+                    found = True
+                    tag_hint = _selector_tag_hint(item_sel)
+                    for idx in range(item_cnt):
+                        scraped = await _extract_action_from_locator(
+                            items_loc.nth(idx),
+                            tag_hint=tag_hint,
+                            index=next_index(),
+                            default_status="done",
+                        )
+                        add_fn(scraped)
+
+    for item_sel in text_sels:
+        with contextlib.suppress(Exception):
+            items_loc = await _locate_items_in_scope(page, scope, scope_sel, item_sel)
+            if items_loc is None:
+                continue
+            item_cnt = await items_loc.count()
+            if item_cnt <= 0:
+                continue
+            found = True
+            for idx in range(item_cnt):
+                scraped = await _extract_action_from_locator(
+                    items_loc.nth(idx),
+                    tag_hint="",
+                    index=next_index(),
+                    default_status="done",
+                )
+                add_fn(scraped)
+    return found
+
+
+async def scrape_visible_actions(
+    page: Any,
+    selectors: SelectorSet,
+    *,
+    before_activity_count: int = 0,
+) -> list[ScrapedAction]:
+    """Passively scrape visible Gemini Web thinking/skill/memory/tool actions without mutating the DOM."""
+    results: list[ScrapedAction] = []
+    seen_explicit_ids: set[str] = set()
+    seen_fingerprints: set[tuple[str, str, str]] = set()
+
+    def _add(item: ScrapedAction | None) -> None:
+        if item is None:
+            return
+        fp = (item.type, item.title, item.subtitle)
+        if not item.id.startswith("action-"):
+            if item.id in seen_explicit_ids:
+                return
+            seen_explicit_ids.add(item.id)
+            seen_fingerprints.add(fp)
+            results.append(item)
+            return
+        if fp in seen_fingerprints:
+            return
+        seen_fingerprints.add(fp)
+        results.append(item)
+
+    # 1. Identify the active model-response scope for the current turn if available.
+    active_scope: Any = page
+    active_scope_sel: str | None = None
+    found_new_turn_scope = False
+    for resp_sel in _ACTIVITY_CONTAINER_SELECTORS:
+        with contextlib.suppress(Exception):
+            loc = page.locator(resp_sel)
+            cnt = await loc.count()
+            if cnt > before_activity_count:
+                active_scope = loc.nth(cnt - 1)
+                active_scope_sel = resp_sel
+                found_new_turn_scope = True
+                break
+
+    # In multi-turn chats (before_activity_count > 0), never fall back to whole-page
+    # container/item scraping before the current turn's model-response mounts, or prior
+    # turns' historical actions will be re-emitted.
+    can_scrape_turn_scope = found_new_turn_scope or before_activity_count <= 0
+
+    # 2. Try ordered action_list_container selectors within the active scope.
+    container_matched = False
+    if can_scrape_turn_scope:
+        for cont_sel in selectors.action_list_container:
+            with contextlib.suppress(Exception):
+                cont_loc = await _locate_items_in_scope(page, active_scope, active_scope_sel, cont_sel)
+                if cont_loc is None:
+                    continue
+                cont_cnt = await cont_loc.count()
+                if cont_cnt <= 0:
+                    continue
+                container_matched = True
+                for c_idx in range(cont_cnt):
+                    container = cont_loc.nth(c_idx)
+                    combined_sel = f"{active_scope_sel} {cont_sel}" if active_scope_sel else cont_sel
+                    item_found_in_container = await _scrape_item_selectors_in_scope(
+                        page,
+                        container,
+                        combined_sel,
+                        selectors.action_item,
+                        add_fn=_add,
+                        next_index=lambda: len(results),
+                    )
+                    if not item_found_in_container:
+                        for fallback_sel in ('[role="listitem"]', "li"):
+                            with contextlib.suppress(Exception):
+                                items_loc = await _locate_items_in_scope(page, container, combined_sel, fallback_sel)
+                                if items_loc is None:
+                                    continue
+                                item_cnt = await items_loc.count()
+                                if item_cnt <= 0:
+                                    continue
+                                item_found_in_container = True
+                                tag_hint = _selector_tag_hint(fallback_sel)
+                                for idx in range(item_cnt):
+                                    scraped = await _extract_action_from_locator(
+                                        items_loc.nth(idx),
+                                        tag_hint=tag_hint,
+                                        index=len(results),
+                                        default_status="done",
+                                    )
+                                    _add(scraped)
+                                break
+                    if not item_found_in_container:
+                        scraped = await _extract_action_from_locator(
+                            container,
+                            tag_hint=_selector_tag_hint(cont_sel),
+                            index=len(results),
+                            default_status="done",
+                        )
+                        _add(scraped)
+                break
+
+    # 3. Fallback: try ordered action_item selectors directly in the active scope.
+    if can_scrape_turn_scope and not container_matched:
+        await _scrape_item_selectors_in_scope(
+            page,
+            active_scope,
+            active_scope_sel,
+            selectors.action_item,
+            add_fn=_add,
+            next_index=lambda: len(results),
+        )
+
+    # 4. Also check top-level transient tool activity indicators (e.g. sibling of model-response).
+    for tool_sel in selectors.tool_activity_indicator:
+        if tool_sel.startswith("text="):
+            continue
+        with contextlib.suppress(Exception):
+            t_loc = page.locator(tool_sel)
+            t_cnt = await t_loc.count()
+            if t_cnt <= 0:
+                continue
+            tag_hint = _selector_tag_hint(tool_sel)
+            for idx in range(t_cnt):
+                scraped = await _extract_action_from_locator(
+                    t_loc.nth(idx),
+                    tag_hint=tag_hint,
+                    index=len(results),
+                    default_status="running",
+                    transient=True,
+                )
+                _add(scraped)
+            break
+
+    return results

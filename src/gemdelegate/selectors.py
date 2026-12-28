@@ -23,6 +23,8 @@ class SelectorSet:
     chat_mode_button: tuple[str, ...]
     thinking_level_trigger: tuple[str, ...]
     thinking_level_option: tuple[str, ...]
+    action_list_container: tuple[str, ...]
+    action_item: tuple[str, ...]
 
 
 _DEFAULTS = SelectorSet(
@@ -117,6 +119,27 @@ _DEFAULTS = SelectorSet(
         "mat-option",
         '[role="option"]',
     ),
+    action_list_container=(
+        "model-thoughts",
+        "thoughts-container",
+        '[data-test-id="thinking-container"]',
+        '[data-test-id="thought-process"]',
+        '[data-test-id="action-list"]',
+        "tool-call-list",
+        ".thoughts-container",
+    ),
+    action_item=(
+        '[data-test-id="action-item"]',
+        '[data-test-id="thinking-step"]',
+        '[data-test-id="tool-call-item"]',
+        "tool-call-item",
+        "thought-step",
+        "mcp-tool-call-status",
+        '[data-test-id="tool-call-loading"]',
+        ".thought-step",
+        ".action-step",
+        ".tool-call-step",
+    ),
 )
 
 
@@ -138,4 +161,6 @@ def build_selectors(overrides: SelectorsConfig | None = None) -> SelectorSet:
         chat_mode_button=(*overrides.chat_mode_button, *_DEFAULTS.chat_mode_button),
         thinking_level_trigger=(*overrides.thinking_level_trigger, *_DEFAULTS.thinking_level_trigger),
         thinking_level_option=(*overrides.thinking_level_option, *_DEFAULTS.thinking_level_option),
+        action_list_container=(*overrides.action_list_container, *_DEFAULTS.action_list_container),
+        action_item=(*overrides.action_item, *_DEFAULTS.action_item),
     )

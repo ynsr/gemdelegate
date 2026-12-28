@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 from urllib.parse import urlparse
 
+from .action_events import ActionEvent, ActionEventTracker
 from .approvals import ApprovalTracker, handle_approval_card
 from .browser_cdp import BASE_LAUNCH_ARGS as BASE_LAUNCH_ARGS
 from .browser_cdp import build_chromium_args as build_chromium_args
@@ -39,6 +40,7 @@ from .dom_extract import (
     read_page_visibility_state,
     read_response_activity_fingerprint,
     read_ui_host_state,
+    scrape_visible_actions,
     snapshot_activity_containers,
     snapshot_responses,
     try_js_click_if_actionable,
@@ -203,6 +205,7 @@ class GeminiBackend(ABC):
         on_activity_check: Callable[[], bool] | None = None,
         on_dom_activity: Callable[[], None] | None = None,
         on_chat_url: Callable[[str], None] | None = None,
+        on_action_event: Callable[[ActionEvent], None] | None = None,
         max_task_duration_s: float = 0.0,
         watch_existing: bool = False,
         wait_for_idle_s: float = 0.0,
@@ -242,12 +245,14 @@ class FakeBackend(GeminiBackend):
         authenticated: bool = True, fail_after_chunks: GemdelegateError | None = None,
         fail_before_stream: GemdelegateError | None = None, on_ask: Callable[[str], None] | None = None,
         page_lang: str | None = None,
+        actions: list[ActionEvent] | None = None,
     ) -> None:
         self.chunks = chunks if chunks is not None else ["Test response."]
         self.chat_url, self.authenticated = chat_url, authenticated
         self.fail_after_chunks, self.fail_before_stream = fail_after_chunks, fail_before_stream
         self.on_ask = on_ask
         self.page_lang = page_lang
+        self.actions = actions
         self.last_page_lang: str | None = None
         self.closed_browser_calls = self.shutdown_idle_calls = 0
         self.calls: list[dict[str, Any]] = []
@@ -269,6 +274,7 @@ class FakeBackend(GeminiBackend):
         on_activity_check: Callable[[], bool] | None = None,
         on_dom_activity: Callable[[], None] | None = None,
         on_chat_url: Callable[[str], None] | None = None,
+        on_action_event: Callable[[ActionEvent], None] | None = None,
         max_task_duration_s: float = 0.0,
         watch_existing: bool = False,
         wait_for_idle_s: float = 0.0,
@@ -288,7 +294,7 @@ class FakeBackend(GeminiBackend):
             "watch_existing": watch_existing,
             "wait_for_idle_s": wait_for_idle_s,
             "on_activity_check": on_activity_check, "on_dom_activity": on_dom_activity,
-            "on_chat_url": on_chat_url,
+            "on_chat_url": on_chat_url, "on_action_event": on_action_event,
         })
         if self.fail_before_stream is not None:
             raise self.fail_before_stream
@@ -299,6 +305,9 @@ class FakeBackend(GeminiBackend):
             on_chat_url(observed_url)
         if self.on_ask is not None:
             self.on_ask(prompt)
+        if on_action_event is not None and self.actions is not None:
+            for ev in self.actions:
+                on_action_event(ev)
         if on_poll is not None:
             if (early := on_poll()) is not None:
                 c_url = early.chat_url or chat_url or self.chat_url
@@ -310,7 +319,12 @@ class FakeBackend(GeminiBackend):
                 on_delta(chunk)
         if self.fail_after_chunks is not None:
             raise self.fail_after_chunks
-        return AskResponse(response="".join(full), model=model, chat_url=chat_url or self.chat_url)
+        full_text = "".join(full)
+        if on_action_event is not None and self.actions is None and full_text:
+            tracker = ActionEventTracker()
+            for ev in tracker.ingest([], response_text=full_text, busy=False):
+                on_action_event(ev)
+        return AskResponse(response=full_text, model=model, chat_url=chat_url or self.chat_url)
 
     async def probe_auth(
         self, *, profile_dir: Path, proxy_url: str, timezone: str, max_concurrency: int,
@@ -993,6 +1007,7 @@ class PlaywrightBackend(GeminiBackend):
         on_activity_check: Callable[[], bool] | None = None,
         on_dom_activity: Callable[[], None] | None = None,
         on_chat_url: Callable[[str], None] | None = None,
+        on_action_event: Callable[[ActionEvent], None] | None = None,
         max_task_duration_s: float = 0.0,
         watch_existing: bool = False,
         wait_for_idle_s: float = 0.0,
@@ -1002,6 +1017,8 @@ class PlaywrightBackend(GeminiBackend):
         self._last_seen_picker = None
         page = None
         http_statuses: list[tuple[str, int]] = []
+        action_tracker = ActionEventTracker() if on_action_event is not None else None
+        action_turn_error = ""
         async with async_playwright() as p:
             exe = resolve_browser_binary(browser_binary, p.chromium.executable_path)
             meta = ensure_cdp_browser(
@@ -1494,6 +1511,31 @@ class PlaywrightBackend(GeminiBackend):
                             activity_this_tick = True
                             _record_activity(time.monotonic())
                         busy = generating or tool_active or card_visible
+                        if action_tracker is not None and on_action_event is not None:
+                            with contextlib.suppress(Exception):
+                                scraped = await scrape_visible_actions(
+                                    page,
+                                    self.selectors,
+                                    before_activity_count=before_activity_count,
+                                )
+                                for ev in action_tracker.ingest(scraped, response_text=emitted, busy=busy):
+                                    on_action_event(ev)
+                                if card_visible:
+                                    approval_ev = action_tracker.emit_status(
+                                        "Waiting for tool approval",
+                                        status="running",
+                                        event_id="approval",
+                                    )
+                                    if approval_ev is not None:
+                                        on_action_event(approval_ev)
+                                elif action_tracker.is_running("approval"):
+                                    approval_done = action_tracker.emit_status(
+                                        "Tool approval resolved",
+                                        status="done",
+                                        event_id="approval",
+                                    )
+                                    if approval_done is not None:
+                                        on_action_event(approval_done)
                         if busy:
                             saw_busy = True
                             if on_dom_activity is not None:
@@ -1578,6 +1620,8 @@ class PlaywrightBackend(GeminiBackend):
                                     post_nudge_idle_deadline = None
                                     stability.reset()
                                     emitted = ""
+                                    if action_tracker is not None:
+                                        action_tracker.reset_response_progress()
                                     saw_response = False
                                     saw_busy = False
                                     last_change = time.monotonic()
@@ -1686,6 +1730,7 @@ class PlaywrightBackend(GeminiBackend):
                     "RESPONSE_TIMEOUT", f"Gemini response timed out after {timeout_s}s", "increase --timeout"
                 )
             except GemdelegateError as exc:
+                action_turn_error = exc.message
                 if (
                     exc.code in {"UI_SELECTOR_FAILED", "GATE_MISMATCH", "ACCOUNT_MISMATCH", "CHAT_URL_MISMATCH"}
                     and page is not None
@@ -1711,7 +1756,14 @@ class PlaywrightBackend(GeminiBackend):
                     if dump_dom_dir is not None:
                         await dump_page_dom(page, dump_dom_dir)
                 raise
+            except BaseException as exc:
+                action_turn_error = str(exc) or type(exc).__name__
+                raise
             finally:
+                if action_tracker is not None and on_action_event is not None:
+                    with contextlib.suppress(Exception):
+                        for ev in action_tracker.finalize(ok=not action_turn_error, error_detail=action_turn_error):
+                            on_action_event(ev)
                 if page is not None and resp_handler is not None and hasattr(page, "remove_listener"):
                     with contextlib.suppress(Exception):
                         page.remove_listener("response", resp_handler)

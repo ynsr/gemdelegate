@@ -151,6 +151,14 @@ def _query_selector_all(root: _DomNode, selector: str) -> list[_DomNode]:
         needle = selector[5:]
         return [n for n in _iter_elements(root) if needle in n.inner_text()]
 
+    if "," in selector:
+        branches = [b.strip() for b in selector.split(",") if b.strip()]
+        matched_set: set[int] = set()
+        for branch in branches:
+            for node in _query_selector_all(root, branch):
+                matched_set.add(id(node))
+        return [n for n in _iter_elements(root) if id(n) in matched_set]
+
     parts = selector.split()
     current = [root]
     for part in parts:

@@ -67,7 +67,7 @@ def register_cli_help_catalog() -> None:
                     " --resume-task-id, --task-ttl, --headed/--headless,"
                     " --allow-dom-fallback, --approval-mode, --no-nudge, --acceptance,"
                     " --acceptance-retries, --acceptance-timeout, --stream, --strict-outcome,"
-                    " --dump-dom, --output/-o, --json"
+                    " --dump-dom, --events-file, --output/-o, --json"
                 ),
                 constraints=(
                     "MCP inline mode via Browser UI; --allow-dom-fallback only on MCP hub"
