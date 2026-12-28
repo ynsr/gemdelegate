@@ -41,7 +41,7 @@ def register_cli_help_catalog() -> None:
             ),
             "browser": GroupMeta(
                 "Inspect, reap, and stop long-lived profile browser processes.",
-                "browser status -> browser reap -> browser stop",
+                "browser status -> browser active-chat -> browser reap -> browser stop",
             ),
             "task": GroupMeta(
                 "Inspect and cancel queued MCP tasks.",
@@ -112,6 +112,16 @@ def register_cli_help_catalog() -> None:
                 safety=("read-only",),
                 key_flags="--profile/-p, --output/-o, --json",
                 examples=("gemdelegate status --json",),
+            ),
+            "active-chat": HelpMeta(
+                summary="Discover the active non-worker Gemini Web chat URL via read-only CDP inspection.",
+                panel="Core",
+                safety=("read-only",),
+                key_flags="--profile/-p, --json",
+                constraints=(
+                    "Read-only CDP lookup (never spawns or navigates). Exits 0 on resolved, 1 on not_found/ambiguous."
+                ),
+                examples=("gmd active-chat --json", "gmd active-chat --profile work --json"),
             ),
             "inspect-dom": HelpMeta(
                 summary="Calibrate selectors: report matches + semantic candidates (0 prompts, headed).",
@@ -226,6 +236,15 @@ def register_cli_help_catalog() -> None:
                 safety=("read-only",),
                 key_flags="--profile/-p, --json",
                 examples=("gmd browser status --json",),
+            ),
+            "browser active-chat": HelpMeta(
+                summary="Discover the active non-worker Gemini Web chat URL via read-only CDP inspection.",
+                safety=("read-only",),
+                key_flags="--profile/-p, --json",
+                constraints=(
+                    "Read-only CDP lookup (never spawns or navigates). Exits 0 on resolved, 1 on not_found/ambiguous."
+                ),
+                examples=("gmd browser active-chat --json",),
             ),
             "browser stop": HelpMeta(
                 summary="Stop the long-lived CDP browser process for a profile or all profiles.",

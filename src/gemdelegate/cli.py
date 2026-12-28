@@ -16,7 +16,7 @@ from typer._click.core import Exit as _ClickExit
 from typer._click.exceptions import ClickException, NoArgsIsHelpError, UsageError
 
 from . import __version__
-from .cli_browser import browser_app
+from .cli_browser import browser_app, run_active_chat_command
 from .cli_catalog import register_cli_help_catalog
 from .cli_help import RichHelpGroup
 from .cli_profile import (
@@ -508,6 +508,18 @@ def status_cmd(
         print(json.dumps(res._asdict(), indent=2))
     else:
         emit_records([res._asdict()], fmt, no_color=is_no_color())
+
+
+@app.command("active-chat")
+def active_chat_cmd(
+    profile: Annotated[
+        str | None, typer.Option("--profile", "-p", help="Profile name", autocompletion=complete_profiles)
+    ] = None,
+    as_json: JsonFlag = False,
+    no_color: NoColor = False,
+) -> None:
+    """Discover the active non-worker Gemini Web chat URL via read-only CDP inspection."""
+    run_active_chat_command(profile=profile, as_json=as_json)
 
 
 @app.command("inspect-dom")
