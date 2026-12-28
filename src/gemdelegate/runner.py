@@ -20,6 +20,7 @@ import httpx
 from filelock import Timeout
 
 from .acceptance import build_acceptance_retry_prompt, run_acceptance_commands
+from .action_events import ActionEvent, NdjsonEventWriter
 from .approvals import ApprovalTracker
 from .backend import AskResponse, GeminiBackend, PlaywrightBackend
 from .config import ApprovalMode, Config, ProfileConfig, ThinkingLevel, TypingMode, UiMode
@@ -191,6 +192,7 @@ class _TurnContext:
     on_delta: Callable[[str], None] | None
     on_progress: Callable[[str, float, str, int | None], None] | None
     on_session: Callable[[str], None] | None
+    on_action_event: Callable[[ActionEvent], None] | None
     t0: float
 
 
@@ -433,6 +435,7 @@ def _run_turn(
                 on_activity_check=on_activity_check_cb,
                 on_dom_activity=on_dom_activity_cb,
                 on_chat_url=_on_chat_url,
+                on_action_event=ctx.on_action_event,
                 max_task_duration_s=float(ctx.cfg.limits.max_task_duration_s),
                 watch_existing=watch_existing,
                 wait_for_idle_s=wait_for_idle_s,
@@ -543,6 +546,7 @@ def execute_ask(
     acceptance_retries: int | None = None,
     acceptance_timeout_s: float | None = None,
     dump_dom: Path | None = None,
+    events_file: Path | None = None,
     cwd: Path | None = None,
     stdin: TextIO | None = None,
     backend: GeminiBackend | None = None,
@@ -672,6 +676,7 @@ def execute_ask(
 
     acquired: AcquiredProfile | None = None
     be: GeminiBackend | None = None
+    event_writer = NdjsonEventWriter(events_file) if events_file is not None else None
     with _signal_guard():
         try:
             acquired = resolve_and_acquire_profile(cfg, profile_name=profile_name)
@@ -774,6 +779,7 @@ def execute_ask(
                 on_delta=on_delta,
                 on_progress=on_progress,
                 on_session=on_session,
+                on_action_event=event_writer.write_event if event_writer is not None else None,
                 t0=t0,
             )
             captured_urls: list[str] = []
@@ -907,6 +913,8 @@ def execute_ask(
                 fail_chat_turn(chat_claim, exc)
             raise
         finally:
+            if event_writer is not None:
+                event_writer.close()
             if chat_claim is not None:
                 abort_chat_turn(chat_claim)
             if acquired is not None:

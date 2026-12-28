@@ -251,6 +251,10 @@ def ask_cmd(
         Path | None,
         typer.Option("--dump-dom", help="On UI_SELECTOR_FAILED, write sanitized DOM HTML to this directory"),
     ] = None,
+    events_file: Annotated[
+        Path | None,
+        typer.Option("--events-file", help="Write normalized NDJSON live action events to this .jsonl file"),
+    ] = None,
     output: OutputOpt = None,
     as_json: JsonFlag = False,
     no_color: NoColor = False,
@@ -315,6 +319,7 @@ def ask_cmd(
         acceptance_retries=acceptance_retries,
         acceptance_timeout_s=acceptance_timeout,
         dump_dom=dump_dom,
+        events_file=events_file,
         on_start=_on_start if stream else None,
         on_task=_on_task if stream else None,
         on_delta=_on_delta if stream else None,

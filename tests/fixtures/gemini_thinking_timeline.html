@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Gemini</title>
+</head>
+<body>
+  <header>
+    <button data-test-id="bard-mode-menu-button" aria-label="Choose model">Gemini 2.5 Pro</button>
+    <button aria-label="Google Account: Side User (side@example.com)" data-email="side@example.com">S</button>
+  </header>
+
+  <main>
+    <model-response>
+      <model-thoughts>
+        <thought-step data-action-id="step-think-1" data-status="done">
+          <mat-icon>psychology</mat-icon>
+          <span class="action-title">Thinking it through</span>
+          <span class="action-subtitle">Inspecting repository structure</span>
+          <details>
+            <summary>Show details</summary>
+            <p>Collapsed reasoning text that must not be scraped.</p>
+          </details>
+        </thought-step>
+        <div data-test-id="action-item" data-action-id="step-skill-2" data-status="done">
+          <mat-icon>extension</mat-icon>
+          <span class="action-title">Loaded skill: workagent-start</span>
+          <span class="action-subtitle">Applying branch workflow</span>
+        </div>
+        <div data-test-id="action-item" data-action-id="step-mem-3" data-status="done">
+          <mat-icon>memory</mat-icon>
+          <span class="action-title">Reviewed memory: Gembridge And Gemdelegate</span>
+          <span class="action-subtitle">Checked test conventions</span>
+        </div>
+        <tool-call-item data-action-id="step-tool-4" aria-busy="true">
+          <mat-spinner></mat-spinner>
+          <span class="action-title">Calling tool: files_read_batch</span>
+          <span class="action-subtitle">Reading src/gemdelegate/backend.py</span>
+          <pre class="tool-output">{"files": ["backend.py"]}</pre>
+          <div class="action-detail" hidden>Hidden output must not appear</div>
+        </tool-call-item>
+      </model-thoughts>
+      <message-content class="model-response-text">
+        <p>Working on the patch now.</p>
+      </message-content>
+    </model-response>
+  </main>
+
+  <footer>
+    <rich-textarea>
+      <div contenteditable="true" role="textbox" aria-label="Enter a prompt here"></div>
+    </rich-textarea>
+    <button aria-label="Stop response" data-test-id="stop-button">Stop</button>
+  </footer>
+</body>
+</html>

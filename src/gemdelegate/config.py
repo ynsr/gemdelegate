@@ -305,6 +305,8 @@ class SelectorsConfig(pydantic.BaseModel):
     chat_mode_button: list[str] = []
     thinking_level_trigger: list[str] = []
     thinking_level_option: list[str] = []
+    action_list_container: list[str] = []
+    action_item: list[str] = []
 
 
 class ProfileConfig(pydantic.BaseModel):
