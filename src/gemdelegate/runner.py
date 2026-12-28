@@ -361,7 +361,7 @@ def _run_turn(
             ctx.acquired.lease.set_claim(chat_url=url, task_id=tid)
         from .browser_reaper import write_runner_lease
 
-        with contextlib.suppress(OSError):
+        with contextlib.suppress(OSError, GemdelegateError):
             write_runner_lease(ctx.acquired.profile_dir, task_id=tid, chat_url=url)
 
     if turn_chat_url:

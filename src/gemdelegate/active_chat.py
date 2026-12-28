@@ -9,6 +9,7 @@ import json
 import os
 import socket
 import struct
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal
@@ -130,7 +131,8 @@ def discover_cdp_port_readonly(
             return port
 
     devtools_file = profile_dir / "DevToolsActivePort"
-    if devtools_file.exists() and singleton_lock_pid(profile_dir) is not None:
+    singleton_pid = singleton_lock_pid(profile_dir) if devtools_file.exists() else None
+    if singleton_pid is not None and pid_alive(singleton_pid):
         try:
             lines = devtools_file.read_text(encoding="utf-8").splitlines()
         except OSError:
@@ -199,8 +201,13 @@ def collect_active_worker_chat_urls(
     return claimed
 
 
-def _recv_exact(sock: socket.socket, buf: bytearray, n: int) -> bytes:
+def _recv_exact(sock: socket.socket, buf: bytearray, n: int, *, deadline: float | None = None) -> bytes:
     while len(buf) < n:
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("CDP websocket read timed out")
+            sock.settimeout(remaining)
         chunk = sock.recv(max(4096, n - len(buf)))
         if not chunk:
             raise EOFError("unexpected EOF from CDP websocket")
@@ -241,24 +248,35 @@ def _cdp_eval_readonly(ws_url: str, expression: str, *, timeout_s: float = 1.0) 
     path = parsed.path or "/"
     if parsed.query:
         path = f"{path}?{parsed.query}"
+    if "\r" in path or "\n" in path:
+        return None
 
+    host_header = f"[{host}]" if ":" in host else host
     ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
     request = (
         f"GET {path} HTTP/1.1\r\n"
-        f"Host: {host}:{port}\r\n"
+        f"Host: {host_header}:{port}\r\n"
         "Upgrade: websocket\r\n"
         "Connection: Upgrade\r\n"
         f"Sec-WebSocket-Key: {ws_key}\r\n"
         "Sec-WebSocket-Version: 13\r\n\r\n"
     ).encode("ascii")
 
+    deadline = time.monotonic() + max(timeout_s, 0.01)
     try:
-        with socket.create_connection((host, port), timeout=timeout_s) as sock:
-            sock.settimeout(timeout_s)
+        with socket.create_connection((host, port), timeout=max(timeout_s, 0.01)) as sock:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            sock.settimeout(remaining)
             sock.sendall(request)
 
             buf = bytearray()
             while b"\r\n\r\n" not in buf:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                sock.settimeout(remaining)
                 chunk = sock.recv(4096)
                 if not chunk:
                     return None
@@ -279,23 +297,28 @@ def _cdp_eval_readonly(ws_url: str, expression: str, *, timeout_s: float = 1.0) 
                     "params": {"expression": expression, "returnByValue": True},
                 }
             )
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            sock.settimeout(remaining)
             _send_ws_text(sock, msg)
 
             fragments: list[bytes] = []
+            fragment_bytes = 0
             for _ in range(32):
-                hdr = _recv_exact(sock, buf, 2)
+                hdr = _recv_exact(sock, buf, 2, deadline=deadline)
                 fin = bool(hdr[0] & 0x80)
                 opcode = hdr[0] & 0x0F
                 masked = bool(hdr[1] & 0x80)
                 length = hdr[1] & 0x7F
                 if length == 126:
-                    length = struct.unpack("!H", _recv_exact(sock, buf, 2))[0]
+                    length = struct.unpack("!H", _recv_exact(sock, buf, 2, deadline=deadline))[0]
                 elif length == 127:
-                    length = struct.unpack("!Q", _recv_exact(sock, buf, 8))[0]
+                    length = struct.unpack("!Q", _recv_exact(sock, buf, 8, deadline=deadline))[0]
                 if length > _MAX_WS_FRAME_BYTES:
                     return None
-                mask_key = _recv_exact(sock, buf, 4) if masked else b""
-                payload = _recv_exact(sock, buf, length)
+                mask_key = _recv_exact(sock, buf, 4, deadline=deadline) if masked else b""
+                payload = _recv_exact(sock, buf, length, deadline=deadline)
                 if masked:
                     payload = bytes(b ^ mask_key[i % 4] for i, b in enumerate(payload))
 
@@ -304,10 +327,14 @@ def _cdp_eval_readonly(ws_url: str, expression: str, *, timeout_s: float = 1.0) 
                 if opcode in {0x9, 0xA}:  # ping / pong
                     continue
                 if opcode in {0x0, 0x1}:
+                    fragment_bytes += len(payload)
+                    if fragment_bytes > _MAX_WS_FRAME_BYTES:
+                        return None
                     fragments.append(payload)
                     if fin:
                         raw = b"".join(fragments).decode("utf-8", errors="replace")
                         fragments.clear()
+                        fragment_bytes = 0
                         try:
                             data = json.loads(raw)
                         except ValueError:
@@ -350,7 +377,7 @@ def discover_active_chat(
     timeout_s: float = 1.5,
     pid_alive: Callable[[int], bool] = is_pid_alive,
     targets_fetcher: Callable[[int, float], list[dict[str, Any]]] = probe_cdp_targets,
-    focus_probe: Callable[[dict[str, Any]], tuple[bool | None, bool | None]] = probe_target_focus_state,
+    focus_probe: Callable[[dict[str, Any]], tuple[bool | None, bool | None]] | None = None,
     queue_dir: Path | None = None,
 ) -> ActiveChatResult:
     """Inspect a profile's running Chrome/CDP tabs read-only to find the user's active Gemini chat."""
@@ -435,12 +462,17 @@ def discover_active_chat(
         )
 
     # Multiple non-worker tabs exist: probe focus/visibility state read-only.
+    probe_fn = (
+        focus_probe
+        if focus_probe is not None
+        else (lambda target: probe_target_focus_state(target, timeout_s=timeout_s))
+    )
     candidates: list[ActiveChatCandidate] = []
     for url, group in grouped_targets.items():
         focused_any: bool | None = None
         visible_any: bool | None = None
         for target in group:
-            f_state, v_state = focus_probe(target)
+            f_state, v_state = probe_fn(target)
             if f_state is True:
                 focused_any = True
             elif f_state is False and focused_any is None:

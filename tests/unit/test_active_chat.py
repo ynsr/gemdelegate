@@ -469,3 +469,67 @@ def test_cli_active_chat_and_browser_alias(tmp_path: Path, monkeypatch: pytest.M
     res_nf_txt = runner.invoke(app, ["active-chat"])
     assert res_nf_txt.exit_code == 1
     assert "status: not_found" in res_nf_txt.stdout
+
+
+def test_devtools_active_port_fallback_respects_pid_alive(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg, pdir = _setup_profile(tmp_path, monkeypatch)
+    (pdir / "DevToolsActivePort").write_text("9333\n/devtools/browser/abc\n", encoding="utf-8")
+    monkeypatch.setattr(ac_mod, "singleton_lock_pid", lambda _d: 43210)
+
+    res = discover_active_chat(cfg, profile_name="work", pid_alive=lambda _pid: False)
+    assert res.status == "not_found"
+
+
+def test_discover_active_chat_forwards_timeout_to_default_focus_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg, pdir = _setup_profile(tmp_path, monkeypatch)
+    _write_meta(pdir, pid=os.getpid(), port=9222)
+    targets = [
+        _page_target("https://gemini.google.com/app/tab_1", title="Tab 1", target_id="t1"),
+        _page_target("https://gemini.google.com/app/tab_2", title="Tab 2", target_id="t2"),
+    ]
+    seen_timeouts: list[float] = []
+
+    def _fake_probe(target: dict[str, Any], *, timeout_s: float = 1.0) -> tuple[bool | None, bool | None]:
+        seen_timeouts.append(timeout_s)
+        return (target["id"] == "t2", True)
+
+    monkeypatch.setattr(ac_mod, "probe_target_focus_state", _fake_probe)
+    res = discover_active_chat(
+        cfg,
+        profile_name="work",
+        timeout_s=2.75,
+        targets_fetcher=lambda _port, _t: targets,
+    )
+    assert res.status == "resolved"
+    assert res.url == "https://gemini.google.com/app/tab_2"
+    assert seen_timeouts == [2.75, 2.75]
+
+
+def test_cdp_eval_readonly_rejects_crlf_and_brackets_ipv6_host(monkeypatch: pytest.MonkeyPatch) -> None:
+    # CRLF in request path must be rejected before opening a socket
+    assert ac_mod._cdp_eval_readonly("ws://127.0.0.1:9222/devtools/page/1\r\nX-Injected: 1", "1+1") is None
+
+    captured_requests: list[bytes] = []
+
+    class _FakeSock:
+        def __enter__(self) -> _FakeSock:
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            return None
+
+        def settimeout(self, _timeout: float) -> None:
+            return None
+
+        def sendall(self, data: bytes) -> None:
+            captured_requests.append(data)
+
+        def recv(self, _n: int) -> bytes:
+            return b""
+
+    monkeypatch.setattr(ac_mod.socket, "create_connection", lambda _addr, timeout=None: _FakeSock())
+    assert ac_mod._cdp_eval_readonly("ws://[::1]:9222/devtools/page/ipv6", "1+1", timeout_s=0.5) is None
+    assert captured_requests
+    assert b"Host: [::1]:9222\r\n" in captured_requests[0]
