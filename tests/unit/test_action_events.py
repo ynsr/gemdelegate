@@ -146,7 +146,7 @@ def test_scrape_visible_actions_from_timeline_fixture_read_only() -> None:
     actions = asyncio.run(scrape_visible_actions(page, selectors, before_activity_count=0))
 
     by_id = {a.id: a for a in actions}
-    assert set(by_id) == {"step-think-1", "step-skill-2", "step-mem-3", "step-tool-4"}
+    assert [a.id for a in actions] == ["step-think-1", "step-skill-2", "step-mem-3", "step-tool-4"]
     assert by_id["step-think-1"].type == "thinking"
     assert by_id["step-think-1"].status == "done"
     assert by_id["step-think-1"].detail == ""
@@ -558,3 +558,257 @@ def test_cli_ask_events_file_preserves_json_stdout(monkeypatch: pytest.MonkeyPat
     assert [ln["type"] for ln in lines] == ["thinking", "tool_call"]
     for ln in lines:
         assert set(ln.keys()) == REQUIRED_SCHEMA_KEYS
+
+
+def test_parse_action_item_html_void_tags_and_aria_hidden_mat_icon() -> None:
+    html = """
+    <img aria-hidden="true" src="icon.png">
+    <input type="hidden" value="x">
+    <mat-icon aria-hidden="true">extension</mat-icon>
+    <span class="action-title">Applied helper</span>
+    <span class="action-subtitle">Line one<br>Line two</span>
+    <span aria-hidden="true">Decorative badge text</span>
+    """
+    action = parse_action_item_html(html, attrs={"data-action-id": "skill-1", "data-status": "done"})
+    assert action is not None
+    assert action.id == "skill-1"
+    assert action.type == "skill"
+    assert action.title == "Applied helper"
+    assert "Line one" in action.subtitle and "Line two" in action.subtitle
+    assert "Decorative badge text" not in action.title
+    assert "Decorative badge text" not in action.subtitle
+
+
+def test_scrape_visible_actions_skips_prior_turns_until_new_turn_mounts() -> None:
+    prior_turn_html = """
+    <html><body><main>
+      <model-response>
+        <model-thoughts>
+          <thought-step data-action-id="old-1" data-status="done">Thinking about old turn</thought-step>
+        </model-thoughts>
+        <message-content class="model-response-text"><p>Old reply</p></message-content>
+      </model-response>
+    </main></body></html>
+    """
+    page = _ReadOnlyGuardPage(prior_turn_html)
+    # before_activity_count=1 means 1 model-response already existed before sending.
+    # Until a 2nd model-response mounts, no prior-turn actions may be scraped.
+    actions = asyncio.run(scrape_visible_actions(page, build_selectors(), before_activity_count=1))
+    assert actions == []
+
+
+def test_scrape_visible_actions_preserves_distinct_explicit_ids_with_same_text() -> None:
+    html = """
+    <html><body><main><model-response>
+      <model-thoughts>
+        <tool-call-item data-action-id="tc-1" data-status="done">Calling tool: files_read</tool-call-item>
+        <tool-call-item data-action-id="tc-2" data-status="done">Calling tool: files_read</tool-call-item>
+      </model-thoughts>
+    </model-response></main></body></html>
+    """
+    page = _ReadOnlyGuardPage(html)
+    actions = asyncio.run(scrape_visible_actions(page, build_selectors(), before_activity_count=0))
+    assert [a.id for a in actions] == ["tc-1", "tc-2"]
+
+
+def test_action_event_tracker_resets_response_progress_when_text_shrinks() -> None:
+    tracker = ActionEventTracker(response_min_step_chars=100)
+    e1 = tracker.ingest([], response_text="x" * 200, busy=True, now_ts="2026-12-27T10:00:00.000Z")
+    assert len(e1) == 1 and e1[0].subtitle == "200 chars"
+
+    # Simulate nudge resetting response text to a shorter reply
+    tracker.reset_response_progress()
+    e2 = tracker.ingest([], response_text="y" * 105, busy=True, now_ts="2026-12-27T10:00:01.000Z")
+    assert len(e2) == 1 and e2[0].subtitle == "105 chars"
+
+    # Also handle implicit shrink without explicit reset_response_progress()
+    e3 = tracker.ingest([], response_text="z" * 101, busy=True, now_ts="2026-12-27T10:00:02.000Z")
+    assert len(e3) == 1 and e3[0].subtitle == "101 chars"
+
+
+def test_ndjson_event_writer_closes_fd_if_fdopen_fails(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import os
+
+    closed_fds: list[int] = []
+    real_close = os.close
+
+    def _spy_close(fd: int) -> None:
+        closed_fds.append(fd)
+        real_close(fd)
+
+    def _boom_fdopen(_fd: int, *_args: Any, **_kwargs: Any) -> Any:
+        raise OSError("fdopen failed")
+
+    monkeypatch.setattr(os, "fdopen", _boom_fdopen)
+    monkeypatch.setattr(os, "close", _spy_close)
+
+    writer = NdjsonEventWriter(tmp_path / "fail.jsonl")
+    ev = ActionEvent(ts="2026-12-27T10:00:00.000Z", id="s1", type="status", title="Test")
+    with pytest.raises(OSError, match="fdopen failed"):
+        writer.write_event(ev)
+    assert len(closed_fds) == 1
+
+
+def test_playwright_backend_finalizes_running_actions_as_error_on_unexpected_exception(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    initial_html = """<html><body>
+      <button aria-label="Google Account: User (u@example.com)" data-email="u@example.com">U</button>
+      <rich-textarea><div contenteditable="true" role="textbox"></div></rich-textarea>
+      <button aria-label="Send message">Send</button>
+    </body></html>"""
+    tick1_html = """<html><body>
+      <button aria-label="Google Account: User (u@example.com)" data-email="u@example.com">U</button>
+      <rich-textarea><div contenteditable="true" role="textbox"></div></rich-textarea>
+      <button aria-label="Send message">Send</button>
+      <model-response>
+        <model-thoughts>
+          <tool-call-item data-action-id="tc-crash" aria-busy="true">Calling tool: shell_exec</tool-call-item>
+        </model-thoughts>
+      </model-response>
+      <button aria-label="Stop response">Stop</button>
+    </body></html>"""
+
+    class _CrashingPage:
+        def __init__(self) -> None:
+            self.url = "https://gemini.google.com/app/chat-crash"
+            self._submitted = False
+            self._polls = 0
+            self._root = _parse_dom(initial_html)
+            self.keyboard = types.SimpleNamespace(insert_text=self._noop)
+
+        async def _noop(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+        async def goto(self, url: str, **_kw: Any) -> None:
+            self.url = url
+
+        async def set_viewport_size(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+        async def close(self) -> None:
+            return None
+
+        def locator(self, selector: str) -> Any:
+            if self._submitted and selector == "model-response message-content":
+                self._polls += 1
+                if self._polls == 1:
+                    self._root = _parse_dom(tick1_html)
+                else:
+                    raise RuntimeError("unexpected browser crash")
+            nodes = _query_selector_all(self._root, selector)
+            page_ref = self
+
+            class _Loc(_FixtureLocator):
+                def locator(self, child_sel: str) -> _Loc:
+                    matched = []
+                    for n in self._nodes:
+                        for found in _query_selector_all(n, child_sel):
+                            if found not in matched:
+                                matched.append(found)
+                    return _Loc(matched)
+
+                @property
+                def first(self) -> _Loc:
+                    return _Loc(self._nodes[:1])
+
+                def nth(self, idx: int) -> _Loc:
+                    return _Loc([self._nodes[idx]] if 0 <= idx < len(self._nodes) else [])
+
+                async def click(self, *_a: Any, **_kw: Any) -> None:
+                    if "Send" in selector:
+                        page_ref._submitted = True
+
+                async def press(self, key: str) -> None:
+                    if key == "Enter":
+                        page_ref._submitted = True
+
+                async def fill(self, _text: str) -> None:
+                    return None
+
+            return _Loc(nodes)
+
+    fake_page = _CrashingPage()
+
+    class _FakeCdp:
+        async def send(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+        async def detach(self) -> None:
+            return None
+
+    class _FakeContext:
+        pages = [fake_page]
+
+        async def new_page(self) -> Any:
+            return fake_page
+
+        async def new_cdp_session(self, _page: Any) -> _FakeCdp:
+            return _FakeCdp()
+
+    class _FakeBrowser:
+        contexts = [_FakeContext()]
+
+        async def close(self) -> None:
+            return None
+
+    class _FakePlaywrightCM:
+        async def __aenter__(self) -> Any:
+            return types.SimpleNamespace(
+                chromium=types.SimpleNamespace(
+                    executable_path="/usr/bin/chromium",
+                    connect_over_cdp=self._connect,
+                )
+            )
+
+        async def _connect(self, _ws: str) -> _FakeBrowser:
+            return _FakeBrowser()
+
+        async def __aexit__(self, *_a: Any) -> None:
+            return None
+
+    fake_pw_mod = types.ModuleType("playwright.async_api")
+    fake_pw_mod.async_playwright = lambda: _FakePlaywrightCM()  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "playwright", types.ModuleType("playwright"))
+    monkeypatch.setitem(sys.modules, "playwright.async_api", fake_pw_mod)
+    monkeypatch.setattr(be_mod, "resolve_browser_binary", lambda *_a, **_kw: "/usr/bin/chromium")
+    monkeypatch.setattr(
+        be_mod,
+        "ensure_cdp_browser",
+        lambda *_a, **_kw: BrowserMetadata(
+            pid=1,
+            port=9222,
+            ws_url="ws://127.0.0.1:9222",
+            proxy_url="socks5://127.0.0.1:1080",
+            timezone="UTC",
+            browser_binary="/usr/bin/chromium",
+        ),
+    )
+
+    write_identity_marker(tmp_path, "u@example.com")
+    be = PlaywrightBackend()
+    collected: list[ActionEvent] = []
+    with pytest.raises(RuntimeError, match="unexpected browser crash"):
+        asyncio.run(
+            be.ask(
+                prompt="Crash test",
+                profile_dir=tmp_path,
+                proxy_url="socks5://127.0.0.1:1080",
+                timezone="UTC",
+                model=None,
+                chat_url=None,
+                timeout_s=5.0,
+                poll_interval_ms=10,
+                settle_ms=20,
+                headed=False,
+                max_concurrency=1,
+                ui_mode=None,
+                on_action_event=collected.append,
+            )
+        )
+
+    assert [(e.id, e.status) for e in collected if e.id == "tc-crash"] == [
+        ("tc-crash", "running"),
+        ("tc-crash", "error"),
+    ]
+    assert "unexpected browser crash" in collected[-1].detail

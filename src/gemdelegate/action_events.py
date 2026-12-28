@@ -158,6 +158,8 @@ class ActionEventTracker:
             resp_status: ActionStatus = "running" if busy else "done"
             resp_title = "Generating response" if busy else "Response ready"
             prev_resp = self._seen.get("response")
+            if resp_len < self._last_response_len:
+                self._last_response_len = 0
             should_update = (
                 prev_resp is None
                 or prev_resp[3] != resp_status
@@ -179,6 +181,10 @@ class ActionEventTracker:
                     emitted.append(ev)
 
         return emitted
+
+    def reset_response_progress(self) -> None:
+        """Reset tracked response length (e.g. when a nudge begins a fresh reply)."""
+        self._last_response_len = 0
 
     def is_running(self, event_id: str) -> bool:
         """Return True when event_id was last emitted with status 'running'."""
@@ -252,7 +258,11 @@ class NdjsonEventWriter:
         if self._fp is None:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             fd = os.open(str(self.path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-            self._fp = os.fdopen(fd, "a", encoding="utf-8")
+            try:
+                self._fp = os.fdopen(fd, "a", encoding="utf-8")
+            except Exception:
+                os.close(fd)
+                raise
         return self._fp
 
     def write_event(self, event: ActionEvent) -> None:

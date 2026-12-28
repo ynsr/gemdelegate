@@ -741,6 +741,9 @@ _DONE_TEXT_RE = re.compile(
 _SPINNER_TAGS = frozenset({"mat-spinner", "mat-progress-spinner", "mat-progress-bar"})
 _ICON_TAGS = frozenset({"mat-icon", "svg"})
 _SKIP_TEXT_TAGS = frozenset({"script", "style", "button"})
+_VOID_HTML_TAGS = frozenset(
+    {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
+)
 _TITLE_CLASS_TOKENS = frozenset({"title", "action-title", "step-title", "tool-name", "header-title", "label"})
 _SUBTITLE_CLASS_TOKENS = frozenset({"subtitle", "action-subtitle", "step-subtitle", "meta", "description"})
 _DETAIL_CLASS_TOKENS = frozenset({"detail", "action-detail", "step-detail", "tool-output", "expanded-content"})
@@ -894,10 +897,8 @@ class _ActionItemHtmlParser(HTMLParser):
         self._subtitle_depth = 0
         self._detail_depth = 0
 
-    def _is_hidden_attrs(self, tag: str, attr_map: dict[str, str]) -> bool:
+    def _is_visually_hidden_attrs(self, tag: str, attr_map: dict[str, str]) -> bool:
         if "hidden" in attr_map:
-            return True
-        if attr_map.get("aria-hidden", "").strip().lower() == "true":
             return True
         if _HIDDEN_STYLE_RE.search(attr_map.get("style", "")):
             return True
@@ -906,20 +907,26 @@ class _ActionItemHtmlParser(HTMLParser):
         cls_tokens = {t.strip().lower() for t in attr_map.get("class", "").split() if t.strip()}
         return bool(cls_tokens & {"hidden", "collapsed", "sr-only", "cdk-visually-hidden"})
 
+    def _is_aria_hidden(self, attr_map: dict[str, str]) -> bool:
+        return attr_map.get("aria-hidden", "").strip().lower() == "true"
+
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         tag = tag.lower()
+        is_void = tag in _VOID_HTML_TAGS
         attr_map = {k.lower(): (v or "") for k, v in attrs}
         cls_tokens = {t.strip().lower() for t in attr_map.get("class", "").split() if t.strip()}
         test_id = attr_map.get("data-test-id", "").lower()
 
         if self._hidden_depth > 0:
-            self._hidden_depth += 1
-            self._stack.append((tag, "hidden"))
+            if not is_void:
+                self._hidden_depth += 1
+                self._stack.append((tag, "hidden"))
             return
 
-        if tag in _SKIP_TEXT_TAGS or self._is_hidden_attrs(tag, attr_map):
-            self._hidden_depth = 1
-            self._stack.append((tag, "hidden"))
+        if tag in _SKIP_TEXT_TAGS or self._is_visually_hidden_attrs(tag, attr_map):
+            if not is_void:
+                self._hidden_depth = 1
+                self._stack.append((tag, "hidden"))
             return
 
         if (
@@ -930,19 +937,34 @@ class _ActionItemHtmlParser(HTMLParser):
         ):
             self.has_spinner = True
 
+        # Extract icon hints before aria-hidden filtering because Angular Material
+        # automatically sets aria-hidden="true" on <mat-icon> elements.
         if tag in _ICON_TAGS:
             for k in ("data-icon", "aria-label"):
                 if attr_map.get(k, "").strip():
                     self.icons.append(attr_map[k].strip())
-            self._icon_depth += 1
-            if self._icon_depth == 1:
-                self._icon_buf = []
-            self._stack.append((tag, "icon"))
+            if not is_void:
+                self._icon_depth += 1
+                if self._icon_depth == 1:
+                    self._icon_buf = []
+                self._stack.append((tag, "icon"))
+            return
+
+        if self._is_aria_hidden(attr_map):
+            if not is_void:
+                self._hidden_depth = 1
+                self._stack.append((tag, "hidden"))
             return
 
         if self._icon_depth > 0:
-            self._icon_depth += 1
-            self._stack.append((tag, "icon"))
+            if not is_void:
+                self._icon_depth += 1
+                self._stack.append((tag, "icon"))
+            return
+
+        if is_void:
+            if tag == "br" and self._visible_chunks:
+                self._visible_chunks.append("\n")
             return
 
         role = "text"
@@ -967,7 +989,7 @@ class _ActionItemHtmlParser(HTMLParser):
             self._detail_depth += 1
             role = "detail"
 
-        if tag in {"div", "p", "li", "br", "h3", "h4", "pre"} and self._visible_chunks:
+        if tag in {"div", "p", "li", "h3", "h4", "pre"} and self._visible_chunks:
             self._visible_chunks.append("\n")
         self._stack.append((tag, role))
 
@@ -1136,8 +1158,83 @@ async def _locate_items_in_scope(page: Any, scope: Any, scope_sel: str | None, i
     if scope is not page and hasattr(scope, "locator"):
         return scope.locator(item_sel)
     if scope_sel and not item_sel.startswith("text="):
+        parts = [p.strip() for p in item_sel.split(",") if p.strip()]
+        if len(parts) > 1:
+            return page.locator(", ".join(f"{scope_sel} {p}" for p in parts))
         return page.locator(f"{scope_sel} {item_sel}")
     return page.locator(item_sel)
+
+
+async def _scrape_item_selectors_in_scope(
+    page: Any,
+    scope: Any,
+    scope_sel: str | None,
+    item_selectors: tuple[str, ...],
+    *,
+    add_fn: Any,
+    next_index: Any,
+) -> bool:
+    """Query CSS item selectors together in DOM order, falling back to per-selector iteration."""
+    found = False
+    css_sels = [s.strip() for s in item_selectors if s.strip() and not s.strip().startswith("text=")]
+    text_sels = [s.strip() for s in item_selectors if s.strip().startswith("text=")]
+
+    if css_sels:
+        combined_css = ", ".join(css_sels)
+        combined_ok = False
+        with contextlib.suppress(Exception):
+            items_loc = await _locate_items_in_scope(page, scope, scope_sel, combined_css)
+            if items_loc is not None:
+                item_cnt = await items_loc.count()
+                combined_ok = True
+                if item_cnt > 0:
+                    found = True
+                    for idx in range(item_cnt):
+                        scraped = await _extract_action_from_locator(
+                            items_loc.nth(idx),
+                            tag_hint="",
+                            index=next_index(),
+                            default_status="done",
+                        )
+                        add_fn(scraped)
+        if not combined_ok:
+            for item_sel in css_sels:
+                with contextlib.suppress(Exception):
+                    items_loc = await _locate_items_in_scope(page, scope, scope_sel, item_sel)
+                    if items_loc is None:
+                        continue
+                    item_cnt = await items_loc.count()
+                    if item_cnt <= 0:
+                        continue
+                    found = True
+                    tag_hint = _selector_tag_hint(item_sel)
+                    for idx in range(item_cnt):
+                        scraped = await _extract_action_from_locator(
+                            items_loc.nth(idx),
+                            tag_hint=tag_hint,
+                            index=next_index(),
+                            default_status="done",
+                        )
+                        add_fn(scraped)
+
+    for item_sel in text_sels:
+        with contextlib.suppress(Exception):
+            items_loc = await _locate_items_in_scope(page, scope, scope_sel, item_sel)
+            if items_loc is None:
+                continue
+            item_cnt = await items_loc.count()
+            if item_cnt <= 0:
+                continue
+            found = True
+            for idx in range(item_cnt):
+                scraped = await _extract_action_from_locator(
+                    items_loc.nth(idx),
+                    tag_hint="",
+                    index=next_index(),
+                    default_status="done",
+                )
+                add_fn(scraped)
+    return found
 
 
 async def scrape_visible_actions(
@@ -1148,12 +1245,20 @@ async def scrape_visible_actions(
 ) -> list[ScrapedAction]:
     """Passively scrape visible Gemini Web thinking/skill/memory/tool actions without mutating the DOM."""
     results: list[ScrapedAction] = []
+    seen_explicit_ids: set[str] = set()
     seen_fingerprints: set[tuple[str, str, str]] = set()
 
     def _add(item: ScrapedAction | None) -> None:
         if item is None:
             return
         fp = (item.type, item.title, item.subtitle)
+        if not item.id.startswith("action-"):
+            if item.id in seen_explicit_ids:
+                return
+            seen_explicit_ids.add(item.id)
+            seen_fingerprints.add(fp)
+            results.append(item)
+            return
         if fp in seen_fingerprints:
             return
         seen_fingerprints.add(fp)
@@ -1162,6 +1267,7 @@ async def scrape_visible_actions(
     # 1. Identify the active model-response scope for the current turn if available.
     active_scope: Any = page
     active_scope_sel: str | None = None
+    found_new_turn_scope = False
     for resp_sel in _ACTIVITY_CONTAINER_SELECTORS:
         with contextlib.suppress(Exception):
             loc = page.locator(resp_sel)
@@ -1169,92 +1275,77 @@ async def scrape_visible_actions(
             if cnt > before_activity_count:
                 active_scope = loc.nth(cnt - 1)
                 active_scope_sel = resp_sel
+                found_new_turn_scope = True
                 break
+
+    # In multi-turn chats (before_activity_count > 0), never fall back to whole-page
+    # container/item scraping before the current turn's model-response mounts, or prior
+    # turns' historical actions will be re-emitted.
+    can_scrape_turn_scope = found_new_turn_scope or before_activity_count <= 0
 
     # 2. Try ordered action_list_container selectors within the active scope.
     container_matched = False
-    for cont_sel in selectors.action_list_container:
-        with contextlib.suppress(Exception):
-            cont_loc = await _locate_items_in_scope(page, active_scope, active_scope_sel, cont_sel)
-            if cont_loc is None:
-                continue
-            cont_cnt = await cont_loc.count()
-            if cont_cnt <= 0:
-                continue
-            container_matched = True
-            for c_idx in range(cont_cnt):
-                container = cont_loc.nth(c_idx)
-                item_found_in_container = False
-                combined_sel = f"{active_scope_sel} {cont_sel}" if active_scope_sel else cont_sel
-                for item_sel in selectors.action_item:
-                    with contextlib.suppress(Exception):
-                        items_loc = await _locate_items_in_scope(page, container, combined_sel, item_sel)
-                        if items_loc is None:
-                            continue
-                        item_cnt = await items_loc.count()
-                        if item_cnt <= 0:
-                            continue
-                        item_found_in_container = True
-                        tag_hint = _selector_tag_hint(item_sel)
-                        for idx in range(item_cnt):
-                            scraped = await _extract_action_from_locator(
-                                items_loc.nth(idx),
-                                tag_hint=tag_hint,
-                                index=len(results),
-                                default_status="done",
-                            )
-                            _add(scraped)
-                if not item_found_in_container:
-                    for fallback_sel in ('[role="listitem"]', "li"):
-                        with contextlib.suppress(Exception):
-                            items_loc = await _locate_items_in_scope(page, container, combined_sel, fallback_sel)
-                            if items_loc is None:
-                                continue
-                            item_cnt = await items_loc.count()
-                            if item_cnt <= 0:
-                                continue
-                            item_found_in_container = True
-                            tag_hint = _selector_tag_hint(fallback_sel)
-                            for idx in range(item_cnt):
-                                scraped = await _extract_action_from_locator(
-                                    items_loc.nth(idx),
-                                    tag_hint=tag_hint,
-                                    index=len(results),
-                                    default_status="done",
-                                )
-                                _add(scraped)
-                            break
-                if not item_found_in_container:
-                    scraped = await _extract_action_from_locator(
+    if can_scrape_turn_scope:
+        for cont_sel in selectors.action_list_container:
+            with contextlib.suppress(Exception):
+                cont_loc = await _locate_items_in_scope(page, active_scope, active_scope_sel, cont_sel)
+                if cont_loc is None:
+                    continue
+                cont_cnt = await cont_loc.count()
+                if cont_cnt <= 0:
+                    continue
+                container_matched = True
+                for c_idx in range(cont_cnt):
+                    container = cont_loc.nth(c_idx)
+                    combined_sel = f"{active_scope_sel} {cont_sel}" if active_scope_sel else cont_sel
+                    item_found_in_container = await _scrape_item_selectors_in_scope(
+                        page,
                         container,
-                        tag_hint=_selector_tag_hint(cont_sel),
-                        index=len(results),
-                        default_status="done",
+                        combined_sel,
+                        selectors.action_item,
+                        add_fn=_add,
+                        next_index=lambda: len(results),
                     )
-                    _add(scraped)
-            break
+                    if not item_found_in_container:
+                        for fallback_sel in ('[role="listitem"]', "li"):
+                            with contextlib.suppress(Exception):
+                                items_loc = await _locate_items_in_scope(page, container, combined_sel, fallback_sel)
+                                if items_loc is None:
+                                    continue
+                                item_cnt = await items_loc.count()
+                                if item_cnt <= 0:
+                                    continue
+                                item_found_in_container = True
+                                tag_hint = _selector_tag_hint(fallback_sel)
+                                for idx in range(item_cnt):
+                                    scraped = await _extract_action_from_locator(
+                                        items_loc.nth(idx),
+                                        tag_hint=tag_hint,
+                                        index=len(results),
+                                        default_status="done",
+                                    )
+                                    _add(scraped)
+                                break
+                    if not item_found_in_container:
+                        scraped = await _extract_action_from_locator(
+                            container,
+                            tag_hint=_selector_tag_hint(cont_sel),
+                            index=len(results),
+                            default_status="done",
+                        )
+                        _add(scraped)
+                break
 
     # 3. Fallback: try ordered action_item selectors directly in the active scope.
-    if not container_matched:
-        for item_sel in selectors.action_item:
-            with contextlib.suppress(Exception):
-                items_loc = await _locate_items_in_scope(page, active_scope, active_scope_sel, item_sel)
-                if items_loc is None:
-                    continue
-                item_cnt = await items_loc.count()
-                if item_cnt <= 0:
-                    continue
-                tag_hint = _selector_tag_hint(item_sel)
-                for idx in range(item_cnt):
-                    scraped = await _extract_action_from_locator(
-                        items_loc.nth(idx),
-                        tag_hint=tag_hint,
-                        index=len(results),
-                        default_status="done",
-                    )
-                    _add(scraped)
-                if results:
-                    break
+    if can_scrape_turn_scope and not container_matched:
+        await _scrape_item_selectors_in_scope(
+            page,
+            active_scope,
+            active_scope_sel,
+            selectors.action_item,
+            add_fn=_add,
+            next_index=lambda: len(results),
+        )
 
     # 4. Also check top-level transient tool activity indicators (e.g. sibling of model-response).
     for tool_sel in selectors.tool_activity_indicator:

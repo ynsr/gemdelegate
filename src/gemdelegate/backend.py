@@ -1620,6 +1620,8 @@ class PlaywrightBackend(GeminiBackend):
                                     post_nudge_idle_deadline = None
                                     stability.reset()
                                     emitted = ""
+                                    if action_tracker is not None:
+                                        action_tracker.reset_response_progress()
                                     saw_response = False
                                     saw_busy = False
                                     last_change = time.monotonic()
@@ -1753,6 +1755,9 @@ class PlaywrightBackend(GeminiBackend):
                     )
                     if dump_dom_dir is not None:
                         await dump_page_dom(page, dump_dom_dir)
+                raise
+            except BaseException as exc:
+                action_turn_error = str(exc) or type(exc).__name__
                 raise
             finally:
                 if action_tracker is not None and on_action_event is not None:
