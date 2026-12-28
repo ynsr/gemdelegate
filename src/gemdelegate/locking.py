@@ -27,6 +27,20 @@ class BrowserMetadata(pydantic.BaseModel):
     last_used_at: float | None = None
 
 
+class SlotClaim(pydantic.BaseModel):
+    """Metadata recording which worker PID and chat URL currently hold a concurrency slot."""
+
+    pid: int
+    slot_index: int
+    task_id: str = ""
+    chat_url: str = ""
+    updated_at: float
+
+
+def _slot_claim_path(profile_dir: Path, slot_index: int) -> Path:
+    return profile_dir / f".slot-{slot_index}.json"
+
+
 class SlotLease:
     """Held concurrency slot for a profile."""
 
@@ -36,9 +50,37 @@ class SlotLease:
         self._lock = lock
         self._released = False
 
+    def set_claim(self, *, chat_url: str = "", task_id: str = "", pid: int | None = None) -> None:
+        """Atomically record the active worker PID / chat URL for this slot."""
+        if self._released:
+            return
+        claim = SlotClaim(
+            pid=os.getpid() if pid is None else pid,
+            slot_index=self.slot_index,
+            task_id=task_id,
+            chat_url=chat_url,
+            updated_at=time.time(),
+        )
+        path = _slot_claim_path(self.profile_dir, self.slot_index)
+        content = claim.model_dump_json()
+        fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(content)
+            with contextlib.suppress(OSError):
+                os.chmod(tmp_path, 0o600)
+            os.replace(tmp_path, path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink()
+            raise
+
     def release(self) -> None:
         if not self._released:
             self._released = True
+            with contextlib.suppress(OSError):
+                _slot_claim_path(self.profile_dir, self.slot_index).unlink()
             with contextlib.suppress(Exception):
                 self._lock.release()
 

@@ -353,10 +353,25 @@ def _run_turn(
 
     emitted_session_url = ""
 
+    def _record_worker_claim(url: str) -> None:
+        if not is_continuable_chat_url(url):
+            return
+        tid = task.task_id if task is not None else ""
+        with contextlib.suppress(OSError):
+            ctx.acquired.lease.set_claim(chat_url=url, task_id=tid)
+        from .browser_reaper import write_runner_lease
+
+        with contextlib.suppress(OSError, GemdelegateError):
+            write_runner_lease(ctx.acquired.profile_dir, task_id=tid, chat_url=url)
+
+    if turn_chat_url:
+        _record_worker_claim(turn_chat_url)
+
     def _on_chat_url(url: str) -> None:
         nonlocal emitted_session_url
         if not is_continuable_chat_url(url):
             return
+        _record_worker_claim(url)
         if captured_chat_url is not None and (not captured_chat_url or captured_chat_url[-1] != url):
             captured_chat_url.append(url)
         if ctx.on_session is not None and url != emitted_session_url:

@@ -8,6 +8,7 @@ from typing import Annotated, Any
 
 import typer
 
+from .active_chat import discover_active_chat
 from .browser_cdp import (
     close_profile_browser,
     detect_process_ozone_platform,
@@ -24,7 +25,7 @@ from .browser_reaper import (
 from .cli_help import RichHelpGroup
 from .cli_profile import JsonFlag, NoColor, complete_profiles, is_no_color
 from .config import load_config, resolve_profile_dir
-from .errors import GemdelegateError
+from .errors import EXIT_ERROR, GemdelegateError
 from .locking import active_slot_count, is_pid_alive, read_browser_metadata
 from .output import emit_records
 
@@ -195,3 +196,44 @@ def browser_reap_cmd(
         print("No profiles configured.")
     else:
         emit_records(rows, "table", no_color=is_no_color())
+
+
+def run_active_chat_command(*, profile: str | None = None, as_json: bool = False) -> None:
+    """Shared handler for `gmd active-chat` and `gmd browser active-chat`."""
+    cfg = load_config()
+    result = discover_active_chat(cfg, profile_name=profile)
+    if as_json:
+        print(json.dumps(result.to_dict(), indent=2))
+    elif result.status == "resolved":
+        print(f"status: {result.status}")
+        print(f"uri: {result.uri}")
+        print(f"url: {result.url}")
+        if result.title:
+            print(f"title: {result.title}")
+    elif result.status == "ambiguous":
+        print(f"status: {result.status}")
+        if result.reason:
+            print(f"reason: {result.reason}")
+        print("candidates:")
+        for cand in result.candidates:
+            suffix = f" ({cand.title})" if cand.title else ""
+            print(f"  - {cand.uri}{suffix}")
+    else:
+        print(f"status: {result.status}")
+        if result.reason:
+            print(f"reason: {result.reason}")
+    if result.status != "resolved":
+        raise typer.Exit(code=EXIT_ERROR)
+
+
+@browser_app.command("active-chat")
+def browser_active_chat_cmd(
+    profile: Annotated[
+        str | None,
+        typer.Option("--profile", "-p", help="Profile name", autocompletion=complete_profiles),
+    ] = None,
+    as_json: JsonFlag = False,
+    no_color: NoColor = False,
+) -> None:
+    """Discover the active non-worker Gemini Web chat URL via read-only CDP inspection."""
+    run_active_chat_command(profile=profile, as_json=as_json)

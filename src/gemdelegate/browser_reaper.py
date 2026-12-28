@@ -53,6 +53,7 @@ class ProcEntry:
 class RunnerLease(pydantic.BaseModel):
     pid: int
     task_id: str = ""
+    chat_url: str = ""
     started_at: float
     updated_at: float
 
@@ -95,6 +96,7 @@ def write_runner_lease(
     *,
     pid: int | None = None,
     task_id: str = "",
+    chat_url: str = "",
     now: float | None = None,
 ) -> RunnerLease:
     ensure_profile_dir(profile_dir)
@@ -102,6 +104,7 @@ def write_runner_lease(
     lease = RunnerLease(
         pid=os.getpid() if pid is None else pid,
         task_id=task_id,
+        chat_url=chat_url,
         started_at=ts,
         updated_at=ts,
     )

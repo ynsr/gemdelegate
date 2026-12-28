@@ -322,6 +322,16 @@ def probe_cdp_version_info(port: int, timeout_s: float = 1.0) -> dict[str, Any]:
         return info if isinstance(info, dict) else {}
 
 
+def probe_cdp_targets(port: int, timeout_s: float = 1.5) -> list[dict[str, Any]]:
+    """Query loopback CDP /json/list bypassing any ambient HTTP proxy env vars (read-only)."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(f"http://127.0.0.1:{port}/json/list", timeout=timeout_s) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+        if not isinstance(data, list):
+            return []
+        return [item for item in data if isinstance(item, dict)]
+
+
 def probe_cdp_ws_url(port: int, timeout_s: float = 1.0) -> str:
     """Query loopback CDP /json/version bypassing any ambient HTTP proxy env vars."""
     info = probe_cdp_version_info(port, timeout_s=timeout_s)
